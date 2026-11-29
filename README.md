@@ -2,7 +2,7 @@
 
 **Status:** Active development  
 **License:** MIT  
-**Python:** 3.10+  
+**Python:** 3.11+  
 **CLI:** `dennis`
 
 **Discover what exists. Transform information through explicit, reviewable procedures. Preserve the evidence of what changed.**
@@ -10,7 +10,7 @@
 Dennis Forge is an information-integrity system built around two complementary capabilities:
 
 1. **Discovery and state capture** — inspect supported targets and establish a structured, inspectable picture of their current state.
-2. **Controlled transformation** — describe intended changes in explicit plans, validate them, and apply supported transformations through reproducible, reviewable steps.
+2. **Controlled transformation** — describe intended changes in explicit, reviewable plans. File-mutating `dennis apply` execution is temporarily unavailable in 0.9.4.1.
 
 The software-development workflow is the primary implemented application today. The underlying approach is intended to be useful anywhere information must be inspected, changed under controlled procedures, and traced afterward—but other domains require their own integrations and validation.
 
@@ -38,7 +38,7 @@ The transformation workflow supports:
 - reviewing intended changes before applying them;
 - packaging plans as portable DEX artifacts;
 - inspecting and rehydrating artifacts;
-- applying supported transformations and generating inverse plans where available;
+- generating inverse plans where available; file-mutating apply execution is deferred;
 - preserving hashes, signatures, and lineage information where the artifact workflow provides them.
 
 The objective is controlled, reproducible change—not automation for its own sake.
@@ -64,7 +64,7 @@ The manifest, plan, and signatures connect a declared transformation to its arti
 The implemented command-line workflow includes stages such as:
 
 ```text
-scan → decide → plan → validate → pack/sign → inspect → rehydrate → apply → invert
+scan → decide → plan → validate → pack/sign → inspect → rehydrate → preview
 ```
 
 The available stages depend on the operation and target. Each stage is intended to be explicit and inspectable.
@@ -89,20 +89,19 @@ Inspect the artifact:
 dennis inspect artifact.dex
 ```
 
-Apply a rehydrated plan:
+Preview a rehydrated plan (this does not change files):
 
 ```bash
 dennis apply rehydrated-plan.json
 ```
 
-Generate and apply an inverse plan when the transformation supports it:
+Generate an inverse plan where supported:
 
 ```bash
 dennis invert rehydrated-plan.json
-dennis apply rehydrated-plan.undo.json
 ```
 
-Review the plan and understand its effects before applying it. Reversibility depends on the operation and the information captured by its plan; it should not be interpreted as a promise that every arbitrary external side effect can be undone.
+In 0.9.4.1, confirmed `dennis apply` plans that would modify files are rejected. Transactional transformation execution is planned for 0.9.5. DEX identity, signatures, evidence, lineage, and recovery are unaffected. Generating an inverse plan does not execute or roll back changes.
 
 ## Integrity, determinism, and lineage
 
@@ -157,7 +156,7 @@ Core commands include:
 - `dennis validate` — validate a plan schema;
 - `dennis export` — export projections;
 - `dennis rehydrate` — convert supported CSV input to canonical JSON;
-- `dennis apply` — apply supported transformations;
+- `dennis apply` — preview a plan; file-mutating execution is unavailable in 0.9.4.1;
 - `dennis invert` — generate an inverse transformation plan;
 - `dennis inspect` — inspect a DEX artifact.
 

@@ -8,6 +8,8 @@ import os
 import hashlib
 import unicodedata
 import copy
+import sys
+import shutil
 
 from dennis.core.hash import sha256_file
 from dennis.utils import git_tracked_files, is_git_repo
@@ -89,6 +91,8 @@ def is_binary_file(file_path: Path) -> bool:
 
 def should_ignore_file(rel_path: Path) -> bool:
     path = rel_path.as_posix()
+    if any(part == ".staging-dir" or part.startswith(".directory_") for part in rel_path.parts):
+        return True
 
     # --------------------------------------------------
     # 1. Ignore git internals
@@ -552,13 +556,13 @@ def parse_git_diff_to_canonical(diff_text: str) -> Dict[str, Any]:
 def generate_observed_diff_directories(
         source_dir: Path,
         target_dir: Path,
-        verbose: bool = False
+        verbose: bool = False,
+        use_git: bool = False,
     ) -> Dict[str, Any]:
     """
     Generate observed diff by comparing two directories.
 
-    If source_dir is a git repository, compares git-tracked files + additions.
-    Otherwise, scans all files in the target directory.
+    Compare the two directory snapshots using Python discovery.
     """
 
     files = []
@@ -569,40 +573,54 @@ def generate_observed_diff_directories(
 
     file_paths = set()
 
-    if is_git_repo(source_dir):
-        try:
-            tracked_files = [
-                p.relative_to(source_dir).as_posix()
-                for p in git_tracked_files(source_dir)
-            ]
-            file_paths = set(Path(p) for p in tracked_files)
-            # if verbose:
-                # print(f"[DEBUG] total file_paths: {len(file_paths)}")
+    for root in (source_dir, target_dir):
+        file_paths.update(f.relative_to(root) for f in root.rglob('*') if f.is_file())
 
-            # include new files from target_dir
-            for f in target_dir.rglob('*'):
-                if not f.is_file():
-                    continue
-
-                rel = f.relative_to(target_dir)
-                if not (source_dir / rel).exists():
-                    file_paths.add(rel)
-
-            print(f"[Dennis] Using git-tracked files + additions ({len(file_paths)} files)")
-
-        except Exception:
-            file_paths = {
-                f.relative_to(target_dir)
-                for f in target_dir.rglob('*') if f.is_file()
-            }
-            print(f"[Dennis] Git detected but failed, scanning full directory ({len(file_paths)} files)")
+    if use_git:
+        git = shutil.which("git")
+        if not git:
+            print("[Dennis] Git unavailable; falling back to Python comparison.")
+        else:
+            try:
+                result = subprocess.run([git, "rev-parse", "--show-toplevel"], cwd=source_dir, capture_output=True, text=True, check=True)
+                appropriate = Path(result.stdout.strip()).resolve() == source_dir.resolve()
+            except (OSError, subprocess.CalledProcessError):
+                appropriate = False
+            if not appropriate and sys.stdin.isatty():
+                try:
+                    answer = input("[Dennis] No Git repository found for the source directory. Initialize a new Git repository here? [y/N]: ")
+                except EOFError:
+                    answer = ""
+                if answer.strip().lower() in {"y", "yes"}:
+                    try:
+                        subprocess.run([git, "init", "--", str(source_dir.resolve())], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        appropriate = True
+                        print("[Dennis] Initialized Git in the source directory; no files were staged or committed.")
+                    except (OSError, subprocess.CalledProcessError):
+                        print("[Dennis] Git initialization failed; falling back to Python comparison. Inspect the source for any partial Git state.")
+            if appropriate:
+                try:
+                    selected = set()
+                    for rel in file_paths:
+                        if should_ignore_file(rel):
+                            continue
+                        left, right = source_dir / rel, target_dir / rel
+                        if not left.is_file() or not right.is_file():
+                            selected.add(rel)
+                            continue
+                        result = subprocess.run([git, "diff", "--no-index", "--quiet", "--no-ext-diff", "--no-textconv", "--", str(left.resolve()), str(right.resolve())], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                        if result.returncode == 1:
+                            selected.add(rel)
+                        elif result.returncode != 0:
+                            raise RuntimeError("git diff failed")
+                    file_paths = selected
+                    print(f"[Dennis] Using Git snapshot comparison ({len(file_paths)} changed candidates)")
+                except (OSError, RuntimeError):
+                    print("[Dennis] Git comparison failed; falling back to Python comparison.")
+            else:
+                print("[Dennis] No suitable source repository; falling back to Python comparison.")
     else:
-        file_paths = {
-            f.relative_to(target_dir)
-            for f in target_dir.rglob('*') if f.is_file()
-        }
-
-        print(f"[Dennis] No git repo detected, scanning full directory ({len(file_paths)} files)")
+        print(f"[Dennis] Using Python directory discovery ({len(file_paths)} files)")
 
     # deterministic ordering
     file_paths = sorted(file_paths)
@@ -659,9 +677,7 @@ def generate_observed_diff_directories(
                 })
 
             except Exception as e:
-                if verbose:
-                    print(f"[ERROR] {rel_path}: {e}")
-                continue
+                raise RuntimeError(f"Unable to compare {rel_path}") from e
 
         # ------------------------
         # MODIFIED FILE
@@ -685,8 +701,8 @@ def generate_observed_diff_directories(
                         'changes': changes
                     })
 
-            except Exception:
-                continue
+            except Exception as e:
+                raise RuntimeError(f"Unable to compare {rel_path}") from e
 
     # --------------------------------------------------
     # 3. REMOVED FILES
@@ -725,8 +741,8 @@ def generate_observed_diff_directories(
                     }]
                 })
 
-            except Exception:
-                continue
+            except Exception as e:
+                raise RuntimeError(f"Unable to compare {rel_path}") from e
 
     # --------------------------------------------------
     # 4. FINALIZE (deterministic)

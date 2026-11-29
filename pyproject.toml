@@ -1,9 +1,9 @@
 [project]
 name = "dennis"
-version = "0.9.4"
-description = "Dennis the Forge core engine - The Fort Knox DEX release"
+version = "0.9.4.1"
+description = "Dennis the Forge diff engine reworked update"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 
 dependencies = [
 "lxml>=4.9",
@@ -30,7 +30,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/dennis"]
-exclude = ["src/dennis/new_feature.py"]
+exclude = ["src/dennis/new_feature.py", "src/dennis/tests/**"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/dennis/schemas/plan.schema.json" = "dennis/schemas/plan.schema.json"
@@ -38,9 +38,8 @@ exclude = ["src/dennis/new_feature.py"]
 [tool.hatch.build.targets.sdist]
 include = [
 "src/dennis",
-"tests",
 "examples",
 "README.md",
 "LICENSE",
 ]
-exclude = ["src/dennis/new_feature.py"]
+exclude = ["src/dennis/new_feature.py", "src/dennis/tests/**"]

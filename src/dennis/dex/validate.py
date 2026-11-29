@@ -62,7 +62,7 @@ def validate_manifest_file(path):
 # DEX Loader
 # ------------------------------------------------------------
 
-def _load_xdex(path: Path):
+def _load_xdex(path: Path, *, out_path=None):
     """
     Load and validate XDEX header, then decrypt payload.
     """
@@ -84,7 +84,7 @@ def _load_xdex(path: Path):
             raise SystemExit("Invalid XDEX header (tampered or corrupted)")
 
     # If header is valid → decrypt
-    decrypted_path = decrypt_xdex(path)
+    decrypted_path = decrypt_xdex(path, out_path=out_path)
 
     return decrypted_path
 
@@ -138,9 +138,9 @@ def _load_external_keys(signature_files):
 # ------------------------------------------------------------
 
 def _find_embedded_key(files, key_id):
-    for name, data in files.items():
+    for name in files:
         if name.endswith(".pub") and key_id in name:
-            return data
+            return files[name]
     return None
 
 
@@ -283,7 +283,7 @@ def _validate_provenance_chain(provenance):
 # MAIN VALIDATOR
 # ------------------------------------------------------------
 
-def validate_dex_file(path: str, signature_files=None):
+def validate_dex_file(path: str, signature_files=None, *, trusted_head=None, authorized_actors=None):
 
     path = Path(path)
 
@@ -294,13 +294,50 @@ def validate_dex_file(path: str, signature_files=None):
     # Detect XDEX
     # --------------------------------------------------
 
-    xdex_result = _load_xdex(path)
+    # Encrypted artifacts are decrypted into an operation-owned workspace;
+    # never overwrite a sibling .dex during validation.
+    from contextlib import ExitStack
+    from dennis.dex.staging import operation_staging
+    stack = ExitStack()
+    try:
+        with path.open("rb") as source:
+            is_xdex = source.read(len(XDEX_MAGIC)) == XDEX_MAGIC
+        if is_xdex:
+            workspace = stack.enter_context(operation_staging())
+            path = Path(_load_xdex(path, out_path=workspace / "decrypted.dex"))
+        return _validate_path(path, signature_files, trusted_head, authorized_actors, is_xdex)
+    finally:
+        stack.close()
 
-    if xdex_result:
-        path = Path(xdex_result)
 
-    manifest, files = _load_dex(path)
+def _validate_path(path, signature_files, trusted_head, authorized_actors, is_xdex):
+    # Keep the verified staged inventory alive throughout validation.
+    from collections.abc import Mapping
+    from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
 
+    class StagedBytes(Mapping):
+        def __init__(self, paths):
+            self.paths = paths
+
+        def __iter__(self):
+            return iter(self.paths)
+
+        def __len__(self):
+            return len(self.paths)
+
+        def __getitem__(self, name):
+            member = self.paths[name]
+            if member.stat().st_size > MAX_JSON:
+                raise ValueError(f"Validation metadata exceeds size limit: {name}")
+            return member.read_bytes()
+
+    with open_staged_archive(path) as (manifest, _, paths):
+        from dennis.dex.signature_history import verify_history
+        history = verify_history(manifest, paths, trusted_head=trusted_head, authorized_actors=authorized_actors) if manifest.get("meta", {}).get("version") == 2 else None
+        return _validate_staged(manifest, StagedBytes(paths), signature_files, history, is_xdex)
+
+
+def _validate_staged(manifest, files, signature_files=None, history=None, is_xdex=False):
     results = {}
 
     payload_bytes = files.get("payload/plan.json")
@@ -341,10 +378,19 @@ def validate_dex_file(path: str, signature_files=None):
     # 3. Signatures
     # --------------------------------------------------
     external_keys = _load_external_keys(signature_files)
-    verifier = _build_verifier(files, external_keys)
-
-    sig_results = verify_signatures(manifest, verifier)
+    from collections import ChainMap
+    from dennis.dex.sign import verify_manifest_signatures
+    overrides = {f"signatures/{key_id}.pub": key for key_id, key in external_keys.items()}
+    details = verify_manifest_signatures(manifest, ChainMap(overrides, files))
+    sig_results = list(zip(manifest.get("signatures", []), (d["valid"] for d in details)))
+    results["signature_details"] = details
     results["signatures"] = sig_results
+    results["signature_status"] = ("unsigned" if not sig_results else
+                                   "valid" if all(ok for _, ok in sig_results) else "invalid")
+    results["signature_valid"] = None if not sig_results else all(ok for _, ok in sig_results)
+    results["signer_trust"] = "not_evaluated"
+    if manifest.get("meta", {}).get("version") == 2:
+        results["signature_history"] = history
 
     # Portable authority evidence is intentionally outside the canonical
     # payload hash.  Its own signature binds it back to that payload identity.
@@ -403,8 +449,14 @@ def validate_dex_file(path: str, signature_files=None):
     # 5. Identity
     # --------------------------------------------------
     results["payload_hash"] = manifest.get("payload", {}).get("hash", {}).get("value")
-    results["container"] = "dex"
+    results["container"] = "xdex" if is_xdex else "dex"
     results["provenance_hash"] = canonical_hash(provenance)
-    results["container"] = "xdex"
-    results["header_valid"] = True
+    results["header_valid"] = True if is_xdex else None
+    results["core_integrity"] = results["payload_integrity"] and results["schema"] and results["regions"]
+    # The existing validate command accepts unsigned artifacts, but an unsigned
+    # artifact has not passed signature verification. Trust remains separate.
+    results["valid"] = bool(results["core_integrity"] and results["provenance"]
+                            and results["signature_status"] != "invalid"
+                            and results["trust_evidence"]["valid"]
+                            and (history is None or history.get("authorization") != "denied"))
     return results

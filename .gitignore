@@ -59,3 +59,10 @@ string*.json
 *.gz
 test_*.py
 architecture_*.py
+
+# Local configuration and private tooling
+.agents/
+.aws/
+.env
+.env.*
+!.env.example

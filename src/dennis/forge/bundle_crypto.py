@@ -74,4 +74,17 @@ def decrypt_bytes(data: bytes, password: bytes) -> bytes:
 
     with pyzipper.AESZipFile(buf, mode="r") as zf:
         zf.setpassword(password)
-        return zf.read("payload.bin")
+        limit = 128 * 1024 * 1024
+        matches = [entry for entry in zf.infolist() if entry.filename == "payload.bin"]
+        if len(matches) != 1 or matches[0].file_size > limit:
+            raise ValueError("Encrypted bundle payload is missing, ambiguous, or exceeds 128 MiB")
+        output = bytearray()
+        with zf.open(matches[0]) as source:
+            while True:
+                block = source.read(min(1024 * 1024, limit + 1 - len(output)))
+                if not block:
+                    break
+                output.extend(block)
+                if len(output) > limit:
+                    raise ValueError("Encrypted bundle payload exceeds 128 MiB")
+        return bytes(output)

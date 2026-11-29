@@ -1,7 +1,5 @@
 import os
-import tarfile
 import json
-import tempfile
 
 
 def validate_plan_from_artifact(path: str) -> dict:
@@ -19,90 +17,81 @@ def validate_plan_from_artifact(path: str) -> dict:
             "warnings": []
         }
 
-    with tempfile.TemporaryDirectory() as tmp:
-
-        try:
-            with tarfile.open(path, "r:gz") as tar:
-                tar.extractall(tmp)
-        except Exception:
-            return {
-                "valid": False,
-                "errors": ["Invalid or corrupted DEX archive"],
-                "warnings": []
+    # The bounded importer verifies the entire archive before exposing the
+    # payload or helper inventory. No archive entries are extracted to paths.
+    from dennis.dex.archive_reader import open_staged_archive
+    try:
+        with open_staged_archive(path) as (_, payload, members):
+            plan = json.loads(payload)
+            if not isinstance(plan, dict):
+                raise ValueError("Invalid plan object")
+            available_helpers = {
+                name.rsplit("/", 1)[-1] for name in members
+                if name.startswith("payload/helpers/")
             }
+    except (ValueError, OSError, KeyError, TypeError):
+        return {"valid": False, "errors": ["Invalid or corrupted DEX archive"], "warnings": []}
 
-        plan_path = os.path.join(tmp, "payload", "plan.json")
+    changes = plan.get("changes", [])
+    if not isinstance(changes, list) or not all(isinstance(change, dict) for change in changes):
+        return {"valid": False, "errors": ["Invalid plan changes"], "warnings": []}
+    if any(not isinstance(change.get("file"), (str, type(None))) or
+           not isinstance(change.get("line"), (int, type(None))) or
+           not isinstance(change.get("type", "replace"), str) for change in changes):
+        return {"valid": False, "errors": ["Invalid plan change fields"], "warnings": []}
 
-        if not os.path.exists(plan_path):
-            return {
-                "valid": False,
-                "errors": ["Missing payload/plan.json"],
-                "warnings": []
-            }
+    if not changes:
+        errors.append("Plan has no changes")
 
-        with open(plan_path) as f:
-            plan = json.load(f)
+    seen = set()
+    helper_refs = set()
 
-        changes = plan.get("changes", [])
+    for idx, change in enumerate(changes):
 
-        if not changes:
-            errors.append("Plan has no changes")
+        file = change.get("file")
+        line = change.get("line")
+        ctype = change.get("type", "replace")
 
-        seen = set()
-        helper_refs = set()
+        # --- basic structure ---
+        if not file:
+            errors.append(f"Change {idx}: missing 'file'")
 
-        for idx, change in enumerate(changes):
+        if line is None:
+            errors.append(f"Change {idx}: missing 'line'")
 
-            file = change.get("file")
-            line = change.get("line")
-            ctype = change.get("type", "replace")
+        # --- duplicate detection ---
+        key = (file, line, ctype)
 
-            # --- basic structure ---
-            if not file:
-                errors.append(f"Change {idx}: missing 'file'")
+        if key in seen:
+            errors.append(f"Duplicate change at {file}:{line} ({ctype})")
+        else:
+            seen.add(key)
 
-            if line is None:
-                errors.append(f"Change {idx}: missing 'line'")
+        # --- type-specific checks ---
+        if ctype == "replace":
+            if "replacement" not in change:
+                errors.append(f"{file}:{line} missing replacement")
 
-            # --- duplicate detection ---
-            key = (file, line, ctype)
+        elif ctype == "helper":
+            ref = change.get("helper_ref") or change.get("helper_id")
 
-            if key in seen:
-                errors.append(f"Duplicate change at {file}:{line} ({ctype})")
+            if not ref:
+                errors.append(f"{file}:{line} helper missing reference")
             else:
-                seen.add(key)
+                helper_refs.add(ref)
 
-            # --- type-specific checks ---
-            if ctype == "replace":
-                if "replacement" not in change:
-                    errors.append(f"{file}:{line} missing replacement")
+    # --- helper existence check ---
+    for ref in helper_refs:
+        ref_name = os.path.basename(ref)
+        if ref_name not in available_helpers:
+            errors.append(f"Missing helper file: {ref}")
 
-            elif ctype == "helper":
-                ref = change.get("helper_ref") or change.get("helper_id")
-
-                if not ref:
-                    errors.append(f"{file}:{line} helper missing reference")
-                else:
-                    helper_refs.add(ref)
-
-        # --- helper existence check ---
-        helpers_dir = os.path.join(tmp, "payload", "helpers")
-
-        if os.path.exists(helpers_dir):
-            available_helpers = set(os.listdir(helpers_dir))
-
-            for ref in helper_refs:
-                ref_name = os.path.basename(ref)
-
-                if ref_name not in available_helpers:
-                    errors.append(f"Missing helper file: {ref}")
-
-        return {
-            "valid": len(errors) == 0,
-            "errors": errors,
-            "warnings": warnings,
-            "stats": {
-                "changes": len(changes),
-                "files": len(set(c.get("file") for c in changes if c.get("file")))
-            }
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "stats": {
+            "changes": len(changes),
+            "files": len(set(c.get("file") for c in changes if c.get("file")))
         }
+    }

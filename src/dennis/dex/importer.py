@@ -27,14 +27,12 @@ def _safe_member_name(name: str):
     Prevent path traversal attacks.
     """
 
-    p = Path(name)
-
-    if p.is_absolute():
-        raise ValueError(f"Invalid absolute path in archive: {name}")
-
-    if ".." in p.parts:
-        raise ValueError(f"Path traversal detected: {name}")
-
+    from pathlib import PurePosixPath
+    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
+        raise ValueError("Invalid archive member path")
+    p = PurePosixPath(name)
+    if p.is_absolute() or any(part in ("", ".", "..") for part in name.split("/")) or p.as_posix() != name:
+        raise ValueError(f"Unsafe or noncanonical archive path: {name}")
     return name
 
 
@@ -67,7 +65,7 @@ def _validate_structure(members):
     return "plan", "payload/plan.json"
 
 
-def import_dex(path):
+def import_dex(path, *, include_members=False):
     """
     Inspect and verify a DEX artifact.
 
@@ -75,73 +73,16 @@ def import_dex(path):
         manifest, payload_bytes
     """
 
-    path = Path(path)
+    from dennis.dex.archive_reader import MAX_CAPTURE, open_staged_archive
 
-    with gzip.open(path, "rb") as gz:
-        tar_bytes = gz.read()
+    with open_staged_archive(path) as (manifest, payload_bytes, members):
+        if include_members:
+            total = sum(member.stat().st_size for member in members.values())
+            if total > MAX_CAPTURE:
+                raise ValueError("DEX member capture exceeds 64 MiB; use open_staged_archive")
+            return manifest, payload_bytes, {name: member.read_bytes() for name, member in members.items()}
+        return manifest, payload_bytes
 
-    tar_buffer = io.BytesIO(tar_bytes)
-
-    with tarfile.open(fileobj=tar_buffer, mode="r") as tar:
-
-        members = tar.getmembers()
-
-        for m in members:
-            _safe_member_name(m.name)
-
-        mode, payload_name = _validate_structure(members)
-        
-        # if mode == "state":
-        #     print("[Dennis] DEX mode: STATE (files + plan)")
-        # else:
-        #     print("[Dennis] DEX mode: PLAN (legacy)")
-
-
-        if payload_name is None:
-            raise ValueError("payload file missing")
-
-        manifest_file = tar.extractfile("manifest.json")
-
-        if manifest_file is None:
-            raise ValueError("manifest.json could not be read")
-
-        manifest = json.load(manifest_file)
-        
-        validate_manifest(manifest)
-        payload_file = tar.extractfile(payload_name)
-
-        if payload_file is None:
-            raise ValueError("payload could not be read")
-
-        payload_bytes = payload_file.read()
-
-        archive_files = {}
-
-        for member in members:
-            file_obj = tar.extractfile(member)
-
-            if file_obj is not None:
-                archive_files[member.name] = file_obj.read()
-
-
-    # --------------------------------------------------------
-    # Verify payload hash
-    # --------------------------------------------------------
-
-    payload_hash_expected = manifest["payload"]["hash"]["value"]
-    payload_hash_actual = canonical_hash(json.loads(payload_bytes))
-
-    # print("EXPECTED:", payload_hash_expected)
-    # print("ACTUAL:", payload_hash_actual)
-    # print("PAYLOAD:", payload_bytes[:200])
-
-    if payload_hash_actual != payload_hash_expected:
-        raise ValueError("Payload hash mismatch")
-    
-    if not _validate_regions(manifest, archive_files):
-        raise ValueError("Regions integrity mismatch")
-
-    return manifest, payload_bytes
 
 def is_xdex(path):
     try:

@@ -50,7 +50,7 @@ def _tarinfo(name, data):
     ti.mode = 0o644
     return ti
 
-def sign_dex(dex_path, private_key_path, key_id=None):
+def sign_dex(dex_path, private_key_path, key_id=None, *, enable_history=False):
     """
     Append a signature to an existing DEX artifact.
     """
@@ -126,6 +126,14 @@ def sign_dex(dex_path, private_key_path, key_id=None):
 
     if not os.path.exists(dex_path):
         raise SystemExit(f"DEX artifact not found: {dex_path}")
+
+    from dennis.dex.signature_v2 import sign_verified_v2
+    if sign_verified_v2(dex_path, signing_key, final_key_id, _now(), enable_history=enable_history):
+        print(f"[Dennis] Artifact signed with key '{final_key_id}'")
+        print(f"[Dennis] New artifact: {dex_path}")
+        return
+    if enable_history:
+        raise ValueError("Authenticated signature history requires DEX v2")
 
     with gzip.open(dex_path, "rb") as gz:
         tar_bytes = gz.read()
@@ -224,6 +232,9 @@ def verify_manifest_signatures(manifest, files):
     details = []
 
     for sig in manifest.get("signatures", []):
+        if not isinstance(sig, dict):
+            details.append({"key_id": None, "valid": False, "error": "malformed signature envelope"})
+            continue
         key_id = sig.get("key_id")
         signature_b64 = sig.get("signature")
         pubkey = files.get(f"signatures/{key_id}.pub")
@@ -244,8 +255,25 @@ def verify_manifest_signatures(manifest, files):
             continue
 
         try:
-            signature = base64.b64decode(signature_b64)
+            signature = base64.b64decode(signature_b64, validate=True)
             verify_key = VerifyKey(pubkey)
+            if manifest.get("meta", {}).get("version") == 2:
+                from dennis.dex.signature_v2 import signature_statement
+                statement = signature_statement(manifest, sig)
+                derived = hashlib.sha256(pubkey).hexdigest()[:16]
+                generated_id = canonical_hash(base64.b64encode(pubkey).decode("ascii"))[:16]
+                if key_id not in {derived, generated_id} or sig.get("derived_key_id") != derived:
+                    raise ValueError("DEX v2 public-key identity mismatch")
+                try:
+                    verify_key.verify(statement, signature)
+                    entry["valid"] = True
+                    entry["verification_method"] = ("ed25519_dex_evidence_finalization_v2"
+                                                    if sig.get("profile") == "dennis-dex-evidence-finalization-v2"
+                                                    else "ed25519_dex_core_v2")
+                except BadSignatureError:
+                    entry["error"] = "signature mismatch"
+                details.append(entry)
+                continue
 
             verification_method = None
             profile = sig.get("profile")
@@ -294,25 +322,20 @@ def verify_dex(dex_path):
     Verify all signatures in a DEX artifact.
     """
 
-    dex_path = Path(dex_path)
-
-    with gzip.open(dex_path, "rb") as gz:
-        tar_bytes = gz.read()
-
-    tar_buffer = io.BytesIO(tar_bytes)
-
-    files = {}
-
-    with tarfile.open(fileobj=tar_buffer, mode="r") as tar:
-        for m in tar.getmembers():
-            f = tar.extractfile(m)
-            if f:
-                files[m.name] = f.read()
-
-    manifest = json.loads(files["manifest.json"])
-
-    details = verify_manifest_signatures(manifest, files)
-
-    results = [(d.get("key_id"), d.get("valid", False)) for d in details]
+    from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
+    with open_staged_archive(dex_path) as (manifest, _, paths):
+        files = {}
+        for signed in manifest.get("signatures", []):
+            if not isinstance(signed, dict):
+                raise ValueError("Malformed signature envelope")
+            name = f"signatures/{signed.get('key_id')}.pub"
+            path = paths.get(name)
+            if path is not None:
+                size = path.stat().st_size
+                if size > MAX_JSON or (manifest.get("meta", {}).get("version") == 2 and size != 32):
+                    raise ValueError("Invalid embedded signature key size")
+                files[name] = path.read_bytes()
+        details = verify_manifest_signatures(manifest, files)
+        results = [(d.get("key_id"), d.get("valid", False)) for d in details]
 
     return results

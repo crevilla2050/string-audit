@@ -20,6 +20,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from nacl.exceptions import BadSignatureError
@@ -47,6 +48,8 @@ def finalization_projection(manifest: dict[str, Any]) -> dict[str, Any]:
     This is deliberately distinct from the legacy DEX semantic subset: adding
     trust evidence never changes the canonical payload identity or lineage.
     """
+    if manifest.get("meta", {}).get("version") == 2:
+        raise TrustEvidenceError("Legacy payload-only finalization is unsupported for DEX v2.")
     descriptor = manifest.get("trust_evidence")
     if not isinstance(descriptor, dict):
         raise TrustEvidenceError("Finalization requires a trust evidence descriptor.")
@@ -65,6 +68,8 @@ def finalization_projection(manifest: dict[str, Any]) -> dict[str, Any]:
 def canonicalize_finalization(manifest: dict[str, Any]) -> bytes:
     try:
         return rfc8785.dumps(finalization_projection(manifest))
+    except TrustEvidenceError:
+        raise
     except (TypeError, ValueError, OverflowError) as exc:
         raise TrustEvidenceError("Finalization commitment cannot be canonicalized.") from exc
 
@@ -161,6 +166,22 @@ def verify_attachment(
     descriptor = manifest.get("trust_evidence")
     if descriptor is None:
         return TrustEvidenceResult(False, True, None, None)
+    if manifest.get("meta", {}).get("version") == 2:
+        try:
+            from dennis.dex.evidence_v2 import PROFILE as V2_PROFILE, verify_document, descriptor_for
+            from dennis.dex.identity import EVIDENCE_V2_PATH
+            if not isinstance(descriptor, dict) or descriptor.get("profile") != V2_PROFILE:
+                raise ValueError("Legacy payload-only evidence is unsupported for DEX v2.")
+            data = files.get(EVIDENCE_V2_PATH)
+            statement, public = verify_document(data, manifest["identity"])
+            if descriptor != descriptor_for(data, statement):
+                raise ValueError("Evidence descriptor mismatch")
+            key_id = statement["issuer"]["key_id"]
+            trusted_key = key_resolver(key_id) if key_resolver is not None else None
+            trusted = None if key_resolver is None else trusted_key == public
+            return TrustEvidenceResult(True, True, True, trusted, descriptor["evidence_id"], key_id)
+        except (KeyError, ValueError, TypeError) as exc:
+            return TrustEvidenceResult(True, False, False, None, error=str(exc))
     try:
         expected = {"profile", "path", "document_type", "document_version", "sha256", "evidence_id"}
         if not isinstance(descriptor, dict) or set(descriptor) != expected:
@@ -190,7 +211,7 @@ def verify_attachment(
         return TrustEvidenceResult(True, False, False, None, error=str(exc))
 
 
-def attach_document(dex_path: str, document_bytes: bytes) -> TrustEvidenceResult:
+def attach_document(dex_path: str, document_bytes: bytes, *, history_signing_key=None) -> TrustEvidenceResult:
     """Atomically embed a verified Portable Trust Evidence 1.0 document.
 
     This deliberately does not change the DEX payload, its payload hash, or
@@ -200,6 +221,24 @@ def attach_document(dex_path: str, document_bytes: bytes) -> TrustEvidenceResult
     from pathlib import Path
 
     artifact = Path(dex_path)
+    # The legacy attachment binds only the payload and would make v2 DEXes
+    # invalid. Verify the artifact and fail before touching its bytes.
+    from dennis.dex.archive_reader import open_staged_archive
+    with open_staged_archive(artifact) as (verified_manifest, _, _):
+        is_v2 = verified_manifest.get("meta", {}).get("version") == 2
+    if is_v2:
+        from dennis.dex.evidence_v2 import attach_evidence
+        try:
+            document = load_document(document_bytes)
+            if document.get("version") != "2.0":
+                raise TrustEvidenceError("Legacy payload-only evidence attachment is unsupported for DEX v2.")
+            key_id = document["statement"]["issuer"]["key_id"]
+            descriptor = attach_evidence(artifact, document_bytes, history_signing_key=history_signing_key)
+            return TrustEvidenceResult(True, True, True, None, descriptor["evidence_id"], key_id)
+        except TrustEvidenceError:
+            raise
+        except (ValueError, TypeError, KeyError) as exc:
+            raise TrustEvidenceError(str(exc)) from exc
     with gzip.open(artifact, "rb") as gz:
         tar_bytes = gz.read()
     files: dict[str, bytes] = {}
@@ -280,6 +319,11 @@ def issue_and_attach(dex_path: str, endpoint: str, bearer_token: str, request_id
     if not isinstance(bearer_token, str) or not bearer_token:
         raise TrustEvidenceError("Bearer credential is required.")
     artifact = Path(dex_path)
+    # Never send a payload-only request for a complete-state DEX v2.
+    from dennis.dex.archive_reader import open_staged_archive
+    with open_staged_archive(artifact) as (verified_manifest, _, _):
+        if verified_manifest.get("meta", {}).get("version") == 2:
+            raise TrustEvidenceError("Legacy payload-only evidence issuance is unsupported for DEX v2.")
     with gzip.open(artifact, "rb") as gz:
         with tarfile.open(fileobj=io.BytesIO(gz.read()), mode="r") as archive:
             manifest = json.loads(archive.extractfile("manifest.json").read())

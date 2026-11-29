@@ -17,7 +17,12 @@ def test_iter_files_use_git_changed_falls_back_to_git_ignored_scan():
         (root / "ignored.txt").write_text("secret\n", encoding="utf-8")
 
         subprocess.run(["git", "add", "a.py", ".gitignore"], cwd=root, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=root, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+        )
 
         paths = list(iter_files(root, git_mode="changed"))
         path_set = {p.resolve() for p in paths}

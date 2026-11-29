@@ -18,7 +18,7 @@ def is_key_trusted(key_id):
     return result is not None
 
 
-def analyze_signatures(artifact):
+def analyze_signatures(artifact, *, verified_results=None):
     """
     Analyze signatures for:
     - validity (cryptographic)
@@ -28,7 +28,7 @@ def analyze_signatures(artifact):
     Returns a structured dict.
     """
 
-    results = verify_dex(artifact)
+    results = verify_dex(artifact) if verified_results is None else verified_results
 
     if not results:
         return {

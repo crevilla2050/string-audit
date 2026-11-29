@@ -19,7 +19,21 @@
         },
         "project_root": { "type": ["string", "null"] },
         "source_plan": { "type": ["string", "null"] },
-        "notes": { "type": ["string", "null"] }
+        "notes": { "type": ["string", "null"] },
+        "parent_binding": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "kind", "parent_identity"],
+          "properties": {
+            "version": {"const": "dennis.plan.parent.v1"},
+            "kind": {"enum": ["root", "derived"]},
+            "parent_identity": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"}
+          },
+          "oneOf": [
+            {"properties": {"kind": {"const": "root"}, "parent_identity": {"type": "null"}}},
+            {"properties": {"kind": {"const": "derived"}, "parent_identity": {"type": "string"}}}
+          ]
+        }
       }
     },
     "changes": {

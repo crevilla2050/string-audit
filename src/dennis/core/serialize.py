@@ -31,6 +31,7 @@ META_FIELD_ORDER = [
     "tool",
     "version",
     "generated_at",
+    "parent_binding",
 ]
 
 

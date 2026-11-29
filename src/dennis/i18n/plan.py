@@ -2,6 +2,7 @@ import json
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
+from dennis import __version__
 from typing import Dict, List
 
 from .apply import load_dictionary, iter_python_files, replace_line
@@ -327,7 +328,7 @@ def generate_plan(
     plan = {
         "meta": {
             "tool": "dennis",
-            "version": "0.9.3",
+            "version": __version__,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "project_root": str(root.resolve()),
             "dictionary": str(dict_path),

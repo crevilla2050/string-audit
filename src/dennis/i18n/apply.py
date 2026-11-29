@@ -29,93 +29,87 @@ def create_artifact_bundle(payload_hash_short: str, root: Path | None = None):
 
     cwd = Path(root).resolve() if root is not None else Path.cwd()
 
-    # --------------------------------------
-    # staging dir
-    # --------------------------------------
+    from dennis.dex.staging import operation_staging
+    import os
 
-    staging = cwd / ".dennis_staging"
+    with operation_staging() as workspace:
+        staging = workspace / "contents"
+        staging.mkdir(mode=0o700)
+        # --------------------------------------
+        # copy artifacts into staging
+        # --------------------------------------
 
-    if staging.exists():
-        shutil.rmtree(staging)
+        for name in ARTIFACT_PATHS:
+            src = cwd / name
 
-    staging.mkdir()
+            if not src.exists():
+                continue
 
-    # --------------------------------------
-    # copy artifacts into staging
-    # --------------------------------------
+            dst = staging / name
 
-    for name in ARTIFACT_PATHS:
-        src = cwd / name
+            if src.is_dir():
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
 
-        if not src.exists():
-            continue
+        # --------------------------------------
+        # create zip
+        # --------------------------------------
 
-        dst = staging / name
+        now = datetime.utcnow()
+        timestamp = now.strftime("%Y-%m-%dT%H-%M-%S-%f")
+        short12 = payload_hash_short[:12]
 
-        if src.is_dir():
-            shutil.copytree(src, dst)
-        else:
-            shutil.copy2(src, dst)
+        cache_dir = Path.home() / ".dennis" / "artifacts_cache" / f"{now.year}" / f"{now.month:02d}"
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # --------------------------------------
-    # create zip
-    # --------------------------------------
+        zip_path = cache_dir / f"artifact_{timestamp}_{short12}.zip"
 
-    now = datetime.utcnow()
-    timestamp = now.strftime("%Y-%m-%dT%H-%M-%S")
-    short12 = payload_hash_short[:12]
+        bundle_meta = {
+            "payload_hash": payload_hash_short,
+            "created_at": datetime.utcnow().isoformat() + "Z"
+        }
 
-    cache_dir = Path.home() / ".dennis" / "artifacts_cache" / f"{now.year}" / f"{now.month:02d}"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    staging = cwd / ".dennis_staging"
-
-    zip_path = cache_dir / f"artifact_{timestamp}_{short12}.zip"
-
-    bundle_meta = {
-        "payload_hash": payload_hash_short,
-        "created_at": datetime.utcnow().isoformat() + "Z"
-    }
-
-    (staging / "bundle.json").write_text(json.dumps(bundle_meta, indent=2))
+        (staging / "bundle.json").write_text(json.dumps(bundle_meta, indent=2))
     
 
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        from zipfile import ZipInfo
+        with zipfile.ZipFile(workspace / "bundle.zip", "x", zipfile.ZIP_DEFLATED) as z:
+            from zipfile import ZipInfo
 
-        seen = set()
+            seen = set()
 
-        for file in staging.rglob("*"):
+            for file in staging.rglob("*"):
 
-            if file.is_dir():
-                continue
+                if file.is_dir():
+                    continue
 
-            arcname = str(file.relative_to(staging))
+                arcname = str(file.relative_to(staging))
 
-            # 🔥 prevent duplicates deterministically
-            if arcname in seen:
-                continue
+                # 🔥 prevent duplicates deterministically
+                if arcname in seen:
+                    continue
 
-            if ".dennis" in file.parts:
-                continue
+                if ".dennis" in file.relative_to(staging).parts:
+                    continue
 
-            seen.add(arcname)
+                seen.add(arcname)
 
-            data = file.read_bytes()
+                data = file.read_bytes()
 
-            zinfo = ZipInfo(arcname)
-            zinfo.date_time = (1980, 1, 1, 0, 0, 0)
+                zinfo = ZipInfo(arcname)
+                zinfo.date_time = (1980, 1, 1, 0, 0, 0)
 
-            z.writestr(zinfo, data)
+                z.writestr(zinfo, data)
 
-            # --------------------------------------
-            # cleanup staging
-            # --------------------------------------
+                # --------------------------------------
+                # cleanup staging
+                # --------------------------------------
 
-    shutil.rmtree(staging)
+        os.link(workspace / "bundle.zip", zip_path)
 
-    print(f"[Dennis] Artifact bundle created → {zip_path}")
+        print(f"[Dennis] Artifact bundle created → {zip_path}")
 
-    return zip_path
+        return zip_path
 
 
 def is_artifact(path: Path) -> bool:
@@ -239,318 +233,183 @@ def register_isolated_helper(helper_id, original_path, new_path):
 # MAIN PLAN APPLY
 # --------------------------------------------------------
 
-def apply_plan(
-    plan_path: Path,
-    dry_run: bool = False,
-    confirm: str | None = None,
-    helper_mode: str = "keep",
-    artifact_policy: str = "keep"
-) -> int:
+def _apply_parts(value):
+    """Accept only canonical POSIX relative names, never filesystem traversal."""
+    if not isinstance(value, str) or not value or '\\' in value or '\x00' in value:
+        raise ValueError('Unsafe apply path')
+    parts = value.split('/')
+    if any(part in ('', '.', '..') for part in parts) or value.startswith('/'):
+        raise ValueError(f'Unsafe apply path: {value!r}')
+    return parts
 
-    import json
+
+def _open_apply_root(path):
+    import os
+    import sys
+    if not sys.platform.startswith('linux') or not hasattr(os, 'O_NOFOLLOW'):
+        raise OSError('Secure apply requires Linux and O_NOFOLLOW')
+    parts = Path(os.path.abspath(path)).parts
+    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_apply_file(root_fd, name, *, writable):
+    import os
+    import stat
+    parts = _apply_parts(name)
+    parent = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        flags = (os.O_RDWR if writable else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(parts[-1], flags, dir_fd=parent)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise ValueError('Apply targets must be regular files with a single link')
+        return parent, fd, parts[-1], (info.st_dev, info.st_ino)
+    except BaseException:
+        os.close(parent)
+        raise
+
+
+def _read_apply_fd(fd):
+    import os
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(os.dup(fd), 'r', encoding='utf-8') as stream:
+        return stream.read().splitlines()
+
+
+def _write_apply_fd(entry, lines):
+    """Fail closed: Linux provides no conditional inode replacement primitive."""
+    raise ValueError('Apply mutations are disabled: safe publication under concurrent writers is unavailable')
+
+
+def apply_plan(plan_path: Path, dry_run: bool = False, confirm: str | None = None,
+               helper_mode: str = 'keep', artifact_policy: str = 'keep') -> int:
+    """Apply supported edits through pinned, no-follow descriptors; not transactional."""
+    import os
+    import secrets
     import datetime
-    from pathlib import Path
-    from typing import Dict, List
-    from dennis.core.hash import canonical_hash
 
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
-
-    source_root_value = (plan.get("meta") or {}).get("source_root")
-    source_root = (
-        Path(source_root_value).expanduser().resolve()
-        if source_root_value
-        else Path.cwd().resolve()
-    )
-    if not source_root.is_dir():
-        raise SystemExit(
-            f"[Dennis] Source root is not an existing directory: {source_root}"
-        )
-
-    def resolve_target(value):
-        target = Path(value).expanduser()
-        return target if target.is_absolute() else source_root / target
-
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    source_root_value = (plan.get('meta') or {}).get('source_root')
+    source_root = Path(os.path.abspath(os.path.expanduser(source_root_value))) if source_root_value else Path.cwd()
     payload_hash = canonical_hash(plan)
-    payload_hash_short = payload_hash[:12]
-
-    changes = plan.get("changes", [])
-
-    helpers = [ch for ch in changes if ch.get("type") == "helper"]
-
-    timestamp = datetime.datetime.utcnow().strftime("%Y-%m-%dT%H-%M-%S")
-    project_name = source_root.name
-    log_path = source_root / f"{project_name}-{timestamp}.json"
-
-    log = {
-        "plan": str(plan_path),
-        "generated_at": timestamp,
-        "changes_total": len(changes),
-        "changes_applied": 0,
-        "warnings": [],
-        "skipped": []
-    }
-
-    # --------------------------------------
-    # PREVIEW MODE
-    # --------------------------------------
-
+    short_hash = payload_hash[:12]
+    changes = plan.get('changes', [])
     if confirm is None:
-        print("\n[Dennis] PREVIEW MODE — no changes will be applied\n")
-        print(f"Payload hash: {payload_hash}")
-        print(f"Short hash:   {payload_hash_short}")
-        print(f"\nTotal changes: {len(changes)}")
-        print(f"Helpers:       {len(helpers)}")
-        print("\nTo apply this artifact, run:\n")
-        print(f"  dennis apply {plan_path} --confirm {payload_hash_short}\n")
+        print('\n[Dennis] PREVIEW MODE — no changes will be applied')
+        print(f'Source root: {source_root}\nPayload hash: {payload_hash}\nShort hash:   {short_hash}')
+        print(f'Total changes: {len(changes)}\nTo apply: dennis apply {plan_path} --confirm {short_hash}')
         return 0
+    if not isinstance(confirm, str) or confirm != short_hash:
+        raise SystemExit('[Dennis] ERROR: Confirmation hash mismatch')
+    if helper_mode != 'keep' or artifact_policy != 'keep':
+        raise SystemExit('[Dennis] Helper deletion and artifact clean/isolate are disabled: secure containment is not implemented')
+    if not isinstance(changes, list):
+        raise SystemExit('[Dennis] Invalid apply changes')
 
-    # --------------------------------------
-    # CONFIRMATION CHECK
-    # --------------------------------------
-
-    if not payload_hash.startswith(confirm):
-        print("\n[Dennis] ERROR: Confirmation hash mismatch\n")
-        raise SystemExit(1)
-
-    # --------------------------------------
-    # HELPER RESOLUTION
-    # --------------------------------------
-
-    required_helpers = {ch.get("helper_id") for ch in helpers}
-    available_helpers = set()
-
-    for ch in helpers:
-        helper_ref = ch.get("helper_ref")
-        if helper_ref:
-            helper_name = Path(helper_ref).name
-            helper_path = source_root / "helpers" / helper_name
-            if helper_path.exists():
-                available_helpers.add(ch.get("helper_id"))
-
-    missing = required_helpers - available_helpers
-    if missing:
-        raise SystemExit(f"[Dennis] Missing helpers: {missing}")
-
-    # --------------------------------------
-    # APPLY HELPERS (INSERT)
-    # --------------------------------------
-
-    helpers = sorted(helpers, key=lambda h: (h.get("file"), h.get("line")))
-    inserted_helpers = set()
-
-    for h in helpers:
-
-        helper_id = h.get("helper_id") or h.get("id")
-
-        if helper_id in inserted_helpers:
-            continue
-
-        target_file = resolve_target(h.get("file"))
-        insert_line = h.get("line") or 1
-        helper_ref = h.get("helper_ref")
-
-        helper_path = source_root / "helpers" / Path(helper_ref).name
-
-        lines = target_file.read_text(encoding="utf-8").splitlines()
-
-        start_marker = HELPER_START.format(helper_id=helper_id)
-
-        if any(line.strip() == start_marker for line in lines):
-            print(f"[Dennis] Skipping helper {helper_id} (already present)")
-            continue
-
-        helper_lines = helper_path.read_text(encoding="utf-8").splitlines()
-
-        wrapped = [
-            HELPER_START.format(helper_id=helper_id),
-            *helper_lines,
-            HELPER_END.format(helper_id=helper_id)
-        ]
-
-        idx = max(0, min(len(lines), insert_line - 1))
-        new_lines = lines[:idx] + wrapped + lines[idx:]
-
-        if not dry_run:
-            target_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-        inserted_helpers.add(helper_id)
-        log["changes_applied"] += 1
-
-    # --------------------------------------
-    # APPLY CHANGES
-    # --------------------------------------
-
-    changes_by_file: Dict[str, List[dict]] = {}
-
-    print(f"\nApplying plan: {plan_path}")
-    print(f"Total changes in plan: {len(changes)}\n")
-
-    for change in changes:
-
-        change_type = change.get("type")
-
-        # --------------------------------------
-        # HELPER REMOVE
-        # --------------------------------------
-
-        if change_type == "helper_remove":
-
-            target_file = resolve_target(change.get("file"))
-            helper_id = change.get("helper_id")
-            helper_ref = change.get("helper_ref")
-
-            lines = target_file.read_text(encoding="utf-8").splitlines()
-
-            start_marker = HELPER_START.format(helper_id=helper_id)
-            end_marker   = HELPER_END.format(helper_id=helper_id)
-
-            new_lines = []
-            inside = False
-            removed = False
-
-            for line in lines:
-
-                if line.strip() == start_marker:
-                    inside = True
-                    removed = True
-                    continue
-
-                if line.strip() == end_marker:
-                    inside = False
-                    continue
-
-                if not inside:
-                    new_lines.append(line)
-
-            if removed:
-                print(f"[Dennis] Removed helper → {target_file}")
-
-                if not dry_run:
-                    target_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-                log["changes_applied"] += 1
-
-            # ---- helper lifecycle ----
-
-            if helper_ref:
-                helper_path = source_root / "helpers" / Path(helper_ref).name
-
-                print(f"DEBUG helper_ref: {helper_ref}")
-                print(f"DEBUG helper_mode: {helper_mode}")
-
-                if helper_mode == "remove":
-                    
-                    if helper_path.exists():
-                        print(f"[Dennis] Removing helper file → {helper_path}")
-                        if not dry_run:
-                            helper_path.unlink()
-
-                elif artifact_policy == "isolate":
-
-                    print("[Dennis] Creating artifact bundle (isolate mode)")
-
-                    if not dry_run:
-                        bundle_path = create_artifact_bundle(payload_hash_short, source_root)
-
-                        # after successful bundle → remove originals
-                        for name in ARTIFACT_PATHS:
-                            path = source_root / name
-
-                            if not path.exists():
-                                continue
-
-                            print(f"[Dennis] Removing artifact after bundle → {path}")
-
-                            if path.is_dir():
-                                shutil.rmtree(path)
-                            else:
-                                path.unlink()
-
-            continue
-
-        # --------------------------------------
-        # STRING TRANSFORMS
-        # --------------------------------------
-
-        if "original" not in change:
-            continue
-
-        changes_by_file.setdefault(change["file"], []).append(change)
-
+    entries = {}
+    root_fd = None
     total = 0
-
-    for file_name, file_changes in changes_by_file.items():
-
-        file_changes.sort(key=lambda c: c["line"])
-        file_path = resolve_target(file_name)
-
-        lines = file_path.read_text(encoding="utf-8").splitlines()
-        normalized = [l.strip() for l in lines]
-
-        for change in file_changes:
-
-            expected = change["original"].strip()
-            replacement = change["replacement"]
-
-            for i, line in enumerate(normalized):
-                if line == expected:
-                    print(f"Applying change → {file_path}:{i+1}")
-                    lines[i] = replacement
-                    normalized[i] = replacement.strip()
-                    total += 1
-                    break
-
+    try:
+        root_fd = _open_apply_root(source_root)
+        # Validate all plan-controlled paths and open every target before mutation.
+        for change in changes:
+            if not isinstance(change, dict):
+                raise ValueError('Invalid apply operation')
+            kind = change.get('type')
+            if kind not in (None, 'helper', 'helper_remove'):
+                raise ValueError(f'Unsupported apply operation: {kind}')
+            name = change.get('file')
+            target_parts = _apply_parts(name)
+            if len(target_parts) != 1:
+                raise ValueError('Nested apply targets are disabled: directory relocation cannot be safely excluded')
+            if kind is None and ('original' not in change or 'replacement' not in change):
+                raise ValueError('Unsupported apply operation')
+            if name not in entries:
+                entries[name] = _open_apply_file(root_fd, name, writable=not dry_run)
+            if kind in ('helper', 'helper_remove'):
+                ref = change.get('helper_ref')
+                parts = _apply_parts(ref)
+                if len(parts) != 2 or parts[0] != 'helpers':
+                    raise ValueError('Helper reference must be helpers/<filename>')
+                if change.get('helper_source') is not None:
+                    _apply_parts(change['helper_source'])
+                if kind == 'helper' and ref not in entries:
+                    entries[ref] = _open_apply_file(root_fd, ref, writable=False)
+        # Build all results in memory before any file is changed.
+        results = {name: _read_apply_fd(entry[1]) for name, entry in entries.items()}
+        touched = set()
+        inserted = set()
+        for change in changes:
+            name = change['file']
+            lines = results[name]
+            kind = change.get('type')
+            if kind == 'helper':
+                helper_id = change.get('helper_id') or change.get('id')
+                if not helper_id:
+                    raise ValueError('Missing helper identity')
+                start = HELPER_START.format(helper_id=helper_id)
+                if helper_id in inserted or any(line.strip() == start for line in lines):
+                    continue
+                idx = max(0, min(len(lines), (change.get('line') or 1) - 1))
+                results[name] = lines[:idx] + [start, *results[change['helper_ref']], HELPER_END.format(helper_id=helper_id)] + lines[idx:]
+                inserted.add(helper_id)
+                touched.add(name)
+            elif kind == 'helper_remove':
+                helper_id = change.get('helper_id')
+                start = HELPER_START.format(helper_id=helper_id)
+                end = HELPER_END.format(helper_id=helper_id)
+                new, inside, removed = [], False, False
+                for line in lines:
+                    if line.strip() == start:
+                        inside, removed = True, True
+                    elif line.strip() == end:
+                        inside = False
+                    elif not inside:
+                        new.append(line)
+                if inside:
+                    raise ValueError('Unterminated helper block')
+                if removed:
+                    results[name] = new
+                    touched.add(name)
+            else:
+                expected = change['original'].strip()
+                for index, line in enumerate(lines):
+                    if line.strip() == expected:
+                        lines[index] = change['replacement']
+                        total += 1
+                        touched.add(name)
+                        break
         if not dry_run:
-            file_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    # --------------------------------------
-    # ARTIFACT POLICY
-    # --------------------------------------
-
-    if artifact_policy != "keep":
-
-        for item in source_root.iterdir():
-
-            if not is_artifact(item):
-                continue
-
-            # -----------------------------
-            # CLEAN
-            # -----------------------------
-
-            if artifact_policy == "clean":
-
-                print(f"[Dennis] Removing artifact → {item}")
-
-                if not dry_run:
-                    if item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-
-            # -----------------------------
-            # ISOLATE
-            # -----------------------------
-
-            elif artifact_policy == "isolate":
-
-                cache_dir = get_artifact_cache_dir()
-                target = cache_dir / item.name
-
-                # avoid overwrite
-                if target.exists():
-                    import time
-                    target = cache_dir / f"{item.stem}_{int(time.time())}{item.suffix}"
-
-                print(f"[Dennis] Isolating artifact → {item} → {target}")
-
-                if not dry_run:
-                    shutil.move(str(item), str(target))
-                    register_artifact(payload_hash_short, bundle_path)
-
-
-    log_path.write_text(json.dumps(log, indent=2), encoding="utf-8")
-
-    print(f"\nApplied {total} changes.")
-    print(f"Log written → {log_path}\n")
-
-    return total
+            if touched:
+                raise ValueError('Apply mutations are disabled: safe publication under concurrent writers is unavailable')
+            # Generated log is confined to root, uniquely named and never replaces a file.
+            log_name = f'{source_root.name}-apply-{secrets.token_hex(12)}.json'
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            log_fd = os.open(log_name, flags, 0o600, dir_fd=root_fd)
+            with os.fdopen(log_fd, 'w', encoding='utf-8') as stream:
+                json.dump({'plan': str(plan_path), 'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(), 'changes_applied': total}, stream, indent=2)
+            print(f'Log written → {source_root / log_name}')
+        print(f'\nApplied {total} changes.')
+        return total
+    except (ValueError, OSError, TypeError, KeyError) as exc:
+        raise SystemExit(f'[Dennis] Apply rejected: {exc}') from exc
+    finally:
+        for parent, fd, _, _ in entries.values():
+            os.close(fd)
+            os.close(parent)
+        if root_fd is not None:
+            os.close(root_fd)

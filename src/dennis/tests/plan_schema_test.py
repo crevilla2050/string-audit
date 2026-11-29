@@ -3,6 +3,7 @@ from copy import deepcopy
 import pytest
 from jsonschema import ValidationError
 
+from dennis import __version__
 from dennis.core.invert import invert_plan
 from dennis.core.schema import validate_plan
 from dennis.i18n.plan import generate_plan
@@ -50,7 +51,7 @@ def test_valid_generated_plan_passes_schema_validation(tmp_path):
     plan = generate_plan(source, dictionary)
 
     assert plan["meta"]["tool"] == "dennis"
-    assert plan["meta"]["version"] == "0.9.3"
+    assert plan["meta"]["version"] == __version__
     assert validate_plan(plan) is None
 
 

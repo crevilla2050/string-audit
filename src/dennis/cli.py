@@ -592,7 +592,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     Execution:
     rehydrate  restore project context from artifact
-    apply      execute transformation plan
+    apply      preview plan (file mutation unavailable in 0.9.4.1)
     """
 
     parser.add_argument(
@@ -649,6 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--baseline",
         help="Baseline DEX artifact for diff-based plan generation"
     )
+    plan_cmd.add_argument("--parent", help="Verified DEX v2 parent artifact to bind into the plan")
 
     plan_cmd.add_argument(
         "--out",
@@ -799,6 +800,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate a plan.json from observed differences"
     )
+    diff_directories_cmd.add_argument("--use-git", action="store_true", help="Explicitly use Git to compare snapshot files")
 
 
     compare_cmd = sub.add_parser(
@@ -853,6 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Generate a plan.json from observed differences"
     )
+    dex_dirs.add_argument("--use-git", action="store_true", help="Explicitly use Git to compare snapshot files")
 
     dex_compare = dex_diff_sub.add_parser(
         "compare",
@@ -994,13 +997,21 @@ def build_parser() -> argparse.ArgumentParser:
     dex_sign.add_argument("artifact", help="Path to artifact.dex")
     dex_sign.add_argument("--key", help="Private key file (ed25519). Overrides active identity.")
     dex_sign.add_argument("--key-id", help="Key identifier to store in signatures/<key_id>.pub (default: derived from public key)")
+    dex_sign.add_argument("--initialize-history", action="store_true", help="Initialize authenticated event history on a DEX without existing envelopes")
 
     dex_verify = dex_sub.add_parser("verify", help="Verify signatures on a DEX artifact")
     dex_verify.add_argument("artifact", help="Path to artifact.dex")
     dex_verify.add_argument("--verbose", action="store_true", help="Show extra verification info (counts only)")
-    dex_attach_evidence = dex_sub.add_parser("attach-evidence", help="Atomically attach Portable Trust Evidence 1.0")
+    dex_local_evidence = dex_sub.add_parser("issue-evidence-v2", help="Issue locally signed portable evidence for a verified DEX v2")
+    dex_local_evidence.add_argument("artifact")
+    dex_local_evidence.add_argument("output")
+    dex_local_evidence.add_argument("--key", required=True, help="Encrypted Dennis private key")
+    dex_local_evidence.add_argument("--purpose", required=True)
+    dex_local_evidence.add_argument("--claims", required=True, help="Path to a JSON object of issuer claims")
+    dex_attach_evidence = dex_sub.add_parser("attach-evidence", help="Atomically attach Portable Trust Evidence")
     dex_attach_evidence.add_argument("artifact", help="Path to artifact.dex")
-    dex_attach_evidence.add_argument("document", help="Path to Portable Trust Evidence 1.0 JSON")
+    dex_attach_evidence.add_argument("document", help="Path to Portable Trust Evidence JSON")
+    dex_attach_evidence.add_argument("--history-key", help="Encrypted key to authenticate an evidence event on a history-enabled DEX")
     dex_issue_evidence = dex_sub.add_parser("issue-and-attach", help="Request evidence and atomically attach it")
     dex_issue_evidence.add_argument("artifact")
     dex_issue_evidence.add_argument("--endpoint", required=True, help="HTTPS Tessa issuance endpoint")
@@ -1106,6 +1117,8 @@ def build_parser() -> argparse.ArgumentParser:
     diff_cmd.add_argument("artifact_a")
     diff_cmd.add_argument("artifact_b")
     diff_cmd.add_argument("--ignore-semantics", action="store_true")
+    diff_cmd.add_argument("--scoped-state", action="store_true", help="Compare verified DEX v2 scoped file states")
+    diff_cmd.add_argument("--keep-generated-files", action="store_true", help="Keep the private scoped-state comparison workspace")
     add_format_argument(diff_cmd)
 
     test_diff_cmd = sub.add_parser(
@@ -1131,6 +1144,8 @@ def build_parser() -> argparse.ArgumentParser:
     pack_cmd = sub.add_parser("pack", help="Create deterministic DEX artifact")
     pack_cmd.add_argument("payload", help="Path to plan.json payload")
     pack_cmd.add_argument("out", help="Output artifact.dex")
+    pack_cmd.add_argument("--keep-generated-files", action="store_true",
+                          help="Keep this operation's private generated files")
     pack_cmd.add_argument(
         "--type",
         default="dennis.plan.v1",
@@ -1222,13 +1237,16 @@ def build_parser() -> argparse.ArgumentParser:
     # apply
     apply_cmd = sub.add_parser(
         "apply",
-        help="Execute transformation plan"
+        help="Preview a plan; file-mutating apply is unavailable in 0.9.4.1",
+        description=("Preview a plan without changing files. Confirmed file-mutating apply is "
+                     "temporarily unavailable in 0.9.4.1; transactional transformation "
+                     "execution is planned for 0.9.5.")
     )
     apply_cmd.add_argument("plan", help="Path to a JSON transformation plan")
 
     apply_cmd.add_argument(
         "--confirm",
-        help="Confirm execution using payload hash prefix"
+        help="Confirm using the exact 12-character short payload hash (file mutation remains disabled)"
     )
     apply_cmd.add_argument(
         "--helper-mode",
@@ -1395,6 +1413,10 @@ def main() -> None:
 
     parser = build_parser()
     args = parser.parse_args()
+    if args.version:
+        from dennis import __version__
+        print(f"dennis {__version__}")
+        return
 
     env_cfg = get_env_config()
     file_cfg = load_config()
@@ -1436,7 +1458,16 @@ def main() -> None:
         sig_ok = sum(1 for _, ok in results["signatures"] if ok)
         sig_total = len(results["signatures"])
 
-        print(f"[OK] Signatures valid ({sig_ok}/{sig_total})")
+        if results["signature_status"] == "unsigned":
+            print("[WARN] No signatures; signature verification was not performed")
+        elif results["signature_status"] == "valid":
+            print(f"[OK] Signatures valid ({sig_ok}/{sig_total})")
+        else:
+            print(f"[FAIL] Signatures invalid ({sig_ok}/{sig_total} valid)")
+        print("Signer trust:", results["signer_trust"])
+        print("Evidence validity:", results["trust_evidence"]["valid"])
+        if "signature_history" in results:
+            print("History completeness:", results["signature_history"].get("historical_completeness", "unknown"))
 
         # Provenance
         if results["provenance"]:
@@ -1450,9 +1481,11 @@ def main() -> None:
         print("Container:", results.get("container", "unknown"))
 
         if results.get("container") == "xdex":
-            print("Header:", "valid" if results.get("header_valid") else "invalid") 
+            print("Header:", "valid" if results.get("header_valid") else "invalid")
         print()
 
+        if not results["valid"]:
+            raise SystemExit(1)
         return
     
     elif args.command == "validate-plan":
@@ -1462,6 +1495,8 @@ def main() -> None:
         result = validate_plan_from_artifact(args.input)
 
         print(json.dumps(result, indent=2))
+        if not result["valid"]:
+            raise SystemExit(1)
         return
     
     
@@ -1647,6 +1682,24 @@ def main() -> None:
         if not source_dir.exists():
             raise SystemExit(f"Source directory does not exist: {source_dir}")
 
+        parent_binding = {"version": "dennis.plan.parent.v1", "kind": "root", "parent_identity": None}
+        if args.parent:
+            from dennis.dex.importer import import_dex
+            parent_manifest, _ = import_dex(args.parent)
+            if parent_manifest.get("meta", {}).get("version") != 2:
+                raise SystemExit("[Dennis] Parent binding requires a verified DEX v2")
+            parent_binding = {"version": "dennis.plan.parent.v1", "kind": "derived",
+                              "parent_identity": parent_manifest["identity"]["value"]}
+        else:
+            print("[Dennis] WARNING: ROOT BASELINE — this plan has no parent binding")
+        if args.baseline:
+            if not args.parent:
+                raise SystemExit("[Dennis] --baseline requires --parent with the same DEX v2")
+            baseline_manifest, _ = import_dex(args.baseline)
+            if baseline_manifest.get("identity", {}).get("value") != parent_binding["parent_identity"]:
+                raise SystemExit("[Dennis] Baseline and bound parent identities differ")
+            raise SystemExit("[Dennis] Baseline transformation generation is unavailable: scope-aware deletion and binary semantics are not established")
+
         # ----------------------------------------
         # MODE: BASELINE
         # ----------------------------------------
@@ -1662,7 +1715,7 @@ def main() -> None:
                 return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
 
             with tempfile.TemporaryDirectory() as tmp_dir:
-                baseline_path = Path(tmp_dir)
+                baseline_path = Path(tmp_dir) / "baseline"
 
                 print(f"[Dennis] Rehydrating baseline → {args.baseline}")
                 rehydrate(args.baseline, output_dir=baseline_path)
@@ -1673,7 +1726,8 @@ def main() -> None:
             plan = {
                 "changes": changes,
                 "meta": {
-                    "baseline": args.baseline
+                    "baseline": args.baseline,
+                    "parent_binding": parent_binding
                     # "generated_at": ts()
                 }
             }
@@ -1831,6 +1885,7 @@ def main() -> None:
             return
 
         plan = result
+        plan.setdefault("meta", {})["parent_binding"] = parent_binding
 
         if args.scan:
             print(
@@ -2045,7 +2100,7 @@ def main() -> None:
                 key_path, pub_path = resolve_identity_paths(active_name)
 
             # Signing is fully handled inside sign_dex
-            sign_dex(artifact, key_path, key_id=key_id)
+            sign_dex(artifact, key_path, key_id=key_id, enable_history=args.initialize_history)
 
             # Resolve derived identity for output consistency
             if key_id:
@@ -2091,16 +2146,45 @@ def main() -> None:
             import json
 
             artifact = args.artifact
-            result = analyze_signatures(artifact)
+            from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
+            from dennis.dex.sign import verify_manifest_signatures
+            with open_staged_archive(artifact) as (manifest, _, paths):
+                keys = {}
+                for entry in manifest.get("signatures", []):
+                    name = f"signatures/{entry.get('key_id')}.pub"
+                    key = paths.get(name)
+                    if key is not None:
+                        if key.stat().st_size > MAX_JSON:
+                            raise ValueError("Embedded signature key exceeds size limit")
+                        keys[name] = key.read_bytes()
+                details = verify_manifest_signatures(manifest, keys)
+                result = analyze_signatures(artifact, verified_results=[(d.get("key_id"), d.get("valid", False)) for d in details])
+                if manifest.get("meta", {}).get("version") == 2:
+                    from dennis.dex.signature_history import verify_history
+                    result["signature_history"] = verify_history(manifest, paths)
 
             print(json.dumps(result, indent=2))
 
             raise SystemExit(0 if result["accepted"] else 1)
 
+        elif args.dex_command == "issue-evidence-v2":
+            from dennis.dex.evidence_v2 import MAX_EVIDENCE, issue_evidence_file
+            claims_path = Path(args.claims)
+            if claims_path.stat().st_size > MAX_EVIDENCE:
+                raise ValueError("Evidence claims exceed size limit")
+            claims = json.loads(claims_path.read_text(encoding="utf-8"))
+            digest = issue_evidence_file(args.artifact, args.key, args.output, purpose=args.purpose, claims=claims)
+            print(json.dumps({"success": True, "sha256": digest, "path": args.output}))
+            return
+
         elif args.dex_command == "attach-evidence":
             from dennis.dex.trust_evidence import attach_document
             document_bytes = Path(args.document).read_bytes()
-            result = attach_document(args.artifact, document_bytes)
+            history_key = None
+            if args.history_key:
+                from dennis.dex.evidence_v2 import load_history_signing_key
+                history_key = load_history_signing_key(args.history_key)
+            result = attach_document(args.artifact, document_bytes, history_signing_key=history_key)
             print(json.dumps({
                 "success": True,
                 "evidence_id": result.evidence_id,
@@ -2569,28 +2653,19 @@ def main() -> None:
 
                     return
             from dennis.core.verification import analyze_signatures
+            from dennis.dex.importer import import_dex
 
-            analysis = analyze_signatures(path)
+            # Verify archive identity before using any embedded inspection data.
+            manifest, _, files = import_dex(path, include_members=True)
+            from dennis.dex.sign import verify_manifest_signatures
+            verified_details = verify_manifest_signatures(manifest, files)
+            analysis = analyze_signatures(path, verified_results=[(d.get("key_id"), d.get("valid", False)) for d in verified_details])
             # --------------------------------------------------------
             # Inspect normal DEX
             # --------------------------------------------------------
 
             try:
 
-                with gzip.open(path, "rb") as gz:
-                    tar_bytes = gz.read()
-
-                tar_buffer = io.BytesIO(tar_bytes)
-
-                files = {}
-
-                with tarfile.open(fileobj=tar_buffer, mode="r") as tar:
-                    for m in tar.getmembers():
-                        f = tar.extractfile(m)
-                        if f:
-                            files[m.name] = f.read()
-
-                manifest = json.loads(files["manifest.json"])
                 # ----------------------------------------
                 # Extract embedded spec (intent)
                 # ----------------------------------------
@@ -2812,6 +2887,8 @@ def main() -> None:
                         "path": str(path),
                     },
                     "meta": manifest.get("meta", {}),
+                    "identity": manifest.get("identity", {}),
+                    "signature_history": ({"status": "valid", "head": manifest["signature_history"]["events"][-1]["hash"] if manifest["signature_history"]["events"] else manifest["signature_history"]["genesis"], "authorization": "unknown", "historical_completeness": "unknown"} if "signature_history" in manifest else {"status": "legacy_unchained", "historical_completeness": "unknown"}) if manifest.get("meta", {}).get("version") == 2 else {},
                     "scope": scope_data if scope_data else {},
                     "payload": {
                         "type": manifest.get("payload", {}).get("type"),
@@ -2912,6 +2989,12 @@ def main() -> None:
         print(f"Hash:        {payload.get('hash')}")
         print(f"Size:        {payload.get('size_bytes')}")
 
+        identity = data.get("identity", {})
+        if identity:
+            print("\nVerified core identity: ", identity.get("value"))
+        history = data.get("signature_history", {})
+        if history:
+            print("Signature-event history:", history.get("status"), "(authorization and completeness:", history.get("authorization", "unknown"), "/", history.get("historical_completeness"), ")")
         lineage = data.get("lineage", {})
         print("\nLineage")
         print("-------")
@@ -3126,11 +3209,18 @@ def main() -> None:
         from dennis.dex.diff import diff_dex
         import json
 
-        result = diff_dex(
-            args.artifact_a,
-            args.artifact_b,
-            ignore_semantics=args.ignore_semantics
-        )
+        if args.scoped_state:
+            from dennis.dex.artifact_compare import compare_dex_artifacts
+            result = compare_dex_artifacts(args.artifact_a, args.artifact_b,
+                                           keep_generated_files=args.keep_generated_files)
+        else:
+            if args.keep_generated_files:
+                raise SystemExit("--keep-generated-files requires --scoped-state")
+            result = diff_dex(
+                args.artifact_a,
+                args.artifact_b,
+                ignore_semantics=args.ignore_semantics
+            )
 
         print(json.dumps(result, indent=2))
 
@@ -3207,7 +3297,7 @@ def main() -> None:
             # ----------------------------------------
             # 1. GENERATE CANONICAL DIFF
             # ----------------------------------------
-            artifact = generate_observed_diff_directories(source_dir, target_dir, verbose=args.verbose)
+            artifact = generate_observed_diff_directories(source_dir, target_dir, verbose=args.verbose, use_git=args.use_git)
 
             if args.create_plan:
                 from dennis.core.diff_to_plan import generate_plan_from_dirs
@@ -3244,7 +3334,8 @@ def main() -> None:
             pack_dex(
                 payload_path=json_path,
                 output_path=dex_path,
-                payload_type="dennis.diff.v1"
+                payload_type="dennis.diff.v1",
+                include_files=False,
             )
 
             # ----------------------------------------
@@ -3360,6 +3451,7 @@ def main() -> None:
         print(f"Payload hash: {payload_hash}")
 
         parent_manifest = None
+        parent_path = None
 
         from dennis.dex.importer import import_dex
 
@@ -3401,7 +3493,9 @@ def main() -> None:
             output_path=Path(args.out),
             payload_type=args.type,
             parent_manifest=parent_manifest,
-            force_detached=args.detached
+            parent_path=parent_path,
+            force_detached=args.detached,
+            keep_generated_files=args.keep_generated_files
         )
 
         # --------------------------------------------------------
@@ -3450,15 +3544,19 @@ def main() -> None:
         artifact = Path(args.artifact)
 
         out_dir = Path(args.out) if args.out else artifact.stem
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        with gzip.open(artifact, "rb") as gz:
-            tar_bytes = gz.read()
-
-        tar_buffer = io.BytesIO(tar_bytes)
-
-        with tarfile.open(fileobj=tar_buffer, mode="r") as tar:
-            tar.extractall(out_dir)
+        from dennis.dex.archive_reader import open_staged_archive
+        from dennis.core.rehydrate import recover_verified_members
+        with open_staged_archive(artifact) as (_, _, members):
+            allowed = {"manifest.json", "payload/plan.json", "meta/spec.json", "meta/dexscope.json",
+                       "evidence/ilpresim-trust-evidence-1.0.json", "evidence/ilpresim-trust-evidence-2.0.json"}
+            for name in members:
+                permitted = (name in allowed or name.startswith("payload/files/") or
+                             name.startswith("payload/helpers/") or
+                             (name.startswith("signatures/") and name.count("/") == 1 and name.endswith(".pub")))
+                if not permitted:
+                    raise ValueError(f"Unsupported DEX archive member: {name}")
+            scoped = {"payload/files/" + name: source for name, source in members.items()}
+            recover_verified_members(scoped, out_dir, include_helpers=False)
 
         print(f"Artifact extracted → {out_dir}")
 
@@ -3493,26 +3591,9 @@ def main() -> None:
                 f"[Dennis] Source path is not an existing directory: {source_root}"
             )
 
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        # ✅ FULL REHYDRATION (files + helpers)
-        rehydrate(artifact, output_dir=out_dir)
-
-        # ✅ THEN extract plan (for UX)
-        manifest, payload_bytes = import_dex(artifact)
-        plan = json.loads(payload_bytes)
-
-        plan_path = out_dir / "rehydrated-plan.json"
-
-        if not isinstance(plan.get("meta"), dict):
-            plan["meta"] = {}
-        plan["meta"]["source_root"] = str(source_root)
-
-        plan_path.write_text(
-            json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
-        )
-
-        print(f"Plan restored → {plan_path}")
+        # The generated plan is staged with recovered files before publication.
+        rehydrate(artifact, output_dir=out_dir, plan_source_root=source_root)
+        print(f"Plan restored → {out_dir / 'rehydrated-plan.json'}")
 
     elif args.command == "apply":
 
@@ -3715,7 +3796,7 @@ def main() -> None:
         print(f"  Source: {source_dir}")
         print(f"  Target: {target_dir}")
 
-        diff_artifact = generate_observed_diff_directories(source_dir, target_dir, verbose=args.verbose)
+        diff_artifact = generate_observed_diff_directories(source_dir, target_dir, verbose=args.verbose, use_git=args.use_git)
 
         if not diff_artifact['payload']['files']:
             print("No differences detected.")

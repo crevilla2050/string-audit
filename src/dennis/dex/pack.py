@@ -9,11 +9,14 @@ import tarfile
 import gzip
 import io
 import json
+import os
+import shutil
+import tempfile
+from functools import wraps
 from hashlib import sha256
 from pathlib import Path
 from pathspec import PathSpec
 from pathspec.patterns import GitWildMatchPattern
-import pytest
 
 from dennis.dex.manifest import (
     build_manifest,
@@ -35,6 +38,7 @@ DEFAULT_IGNORES = [
     ".DS_Store",
     "node_modules/",
     "Thumbs.db",
+    ".staging-dir/",
     "venv/",
     ".venv/",
     ".gitignore",
@@ -133,7 +137,7 @@ def load_dexscope(root_dir):
     }
 
 
-def collect_scoped_files(root_dir):
+def collect_scoped_files(root_dir, scope=None):
     """
     Return files listed in .dexscope.
 
@@ -141,7 +145,8 @@ def collect_scoped_files(root_dir):
         None if .dexscope does not exist.
     """
 
-    scope = load_dexscope(root_dir)
+    if scope is None:
+        scope = load_dexscope(root_dir)
 
     if scope is None:
         return None
@@ -149,6 +154,8 @@ def collect_scoped_files(root_dir):
     files = []
 
     for path_str in scope["active"]:
+        if any(part == ".staging-dir" or part.startswith(".directory_") for part in Path(path_str).parts):
+            continue
         path = root_dir / path_str
         if not path.exists():
             print(
@@ -225,7 +232,7 @@ def collect_project_files(root_dir):
 
     for file_path in sorted(root_dir.rglob("*")):
 
-        if not file_path.is_file():
+        if not file_path.is_file() or any(part == ".staging-dir" or part.startswith(".directory_") for part in file_path.relative_to(root_dir).parts):
             continue
 
         # Existing DEX artifacts are not project input.
@@ -249,6 +256,8 @@ def collect_project_files(root_dir):
 
     for file_path in sorted(dennis_dir.rglob("*")):
 
+        if any(part == ".staging-dir" or part.startswith(".directory_") for part in file_path.relative_to(root_dir).parts):
+            continue
         if not file_path.is_file():
             continue
 
@@ -365,13 +374,26 @@ def _build_regions_manifest(root_dir, files_to_scan):
 # Main packer
 # ------------------------------------------------------------
 
+def _with_snapshot(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        from dennis.dex.staging import operation_staging
+        keep = kwargs.pop('keep_generated_files', False)
+        with operation_staging(keep=keep) as directory:
+            return function(*args, _snapshot_root=directory, **kwargs)
+    return wrapped
+
+
+@_with_snapshot
 def pack_dex(
     payload_path,
     output_path,
     payload_type="dennis.plan.v2",
     include_files=True,
     parent_manifest=None,          # NEW
-    force_detached=False           # NEW
+    force_detached=False,          # NEW
+    parent_path=None,
+    _snapshot_root=None
 ):
     """
     Create a .dex artifact from a payload file.
@@ -386,13 +408,54 @@ def pack_dex(
 
     payload_obj = json.loads(payload_path.read_text())
 
+    # A manifest passed by a caller is not proof that the parent archive is
+    # intact. Re-import the actual parent before accepting its identity.
+    if parent_manifest is not None and parent_path is None:
+        raise ValueError("A parent artifact path is required for verified parent binding")
+    if parent_path is not None:
+        from dennis.dex.importer import import_dex
+        verified_parent, _ = import_dex(parent_path)
+        if verified_parent.get("meta", {}).get("version") != 2:
+            raise ValueError("Parent binding requires a verified DEX v2 artifact")
+        if parent_manifest is not None and parent_manifest != verified_parent:
+            raise ValueError("Parent manifest does not match verified artifact")
+        parent_manifest = verified_parent
+    binding = payload_obj.get("meta", {}).get("parent_binding")
+    if binding is None:
+        if parent_manifest is not None:
+            raise ValueError("Unbound legacy plan cannot accept a parent; regenerate the plan")
+        print("[Dennis] WARNING: Legacy unbound plan treated as a root baseline")
+    elif not isinstance(binding, dict) or set(binding) != {"version", "kind", "parent_identity"} or binding.get("version") != "dennis.plan.parent.v1":
+        raise ValueError("Invalid plan parent binding")
+    elif binding.get("kind") == "root":
+        if binding.get("parent_identity") is not None or parent_manifest is not None:
+            raise ValueError("Root plan cannot have a parent")
+    elif binding.get("kind") == "derived":
+        expected = binding.get("parent_identity")
+        if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+            raise ValueError("Invalid bound parent identity")
+        if parent_manifest is None:
+            raise ValueError("Plan requires its bound parent artifact")
+        if parent_manifest.get("identity", {}).get("value") != expected:
+            raise ValueError("Parent identity does not match plan binding")
+    else:
+        raise ValueError("Invalid plan parent binding kind")
+
     root_dir = payload_path.parent
 
     files_to_pack = []
     regions_manifest = None
+    scope_snapshot = load_dexscope(root_dir)
+    if scope_snapshot is not None:
+        for key in ("active", "inactive"):
+            scope_snapshot[key] = [
+                value for value in scope_snapshot[key]
+                if not any(part == ".staging-dir" or part.startswith(".directory_")
+                           for part in Path(value).parts)
+            ]
 
     if include_files:
-        scope_files = collect_scoped_files(root_dir)
+        scope_files = collect_scoped_files(root_dir, scope_snapshot) if scope_snapshot is not None else None
 
         if scope_files is not None:
             print("[Dennis] Using .dexscope")
@@ -400,8 +463,21 @@ def pack_dex(
         else:
             files_to_pack = collect_project_files(root_dir)
 
+        captured_files = []
+        for source in files_to_pack:
+            if source.name.endswith(".dex"):
+                continue
+            if source.is_symlink() or not source.is_file():
+                raise ValueError(f"Unsupported scoped file: {source}")
+            relative = source.relative_to(root_dir)
+            target = _snapshot_root / "files" / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open("rb") as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            captured_files.append(target)
+        files_to_pack = captured_files
         regions_manifest = _build_regions_manifest(
-            root_dir,
+            _snapshot_root / "files",
             files_to_pack,
         )
 
@@ -421,6 +497,7 @@ def pack_dex(
     }
 
     seen_helper_ids = set()
+    helper_hashes = {}
 
     for ch in payload_obj.get("changes", []):
         if ch.get("type") == "helper":
@@ -435,7 +512,8 @@ def pack_dex(
         payload_obj["patches"].pop("helpers", None)
     
     payload_obj["meta"] = {
-        "operation": payload_obj.get("meta", {}).get("operation", "plan")
+        "operation": payload_obj.get("meta", {}).get("operation", "plan"),
+        **({"parent_binding": binding} if binding is not None else {}),
     }
 
     # --------------------------------------------------------
@@ -464,14 +542,26 @@ def pack_dex(
         if not helper_path_fs.exists():
             raise SystemExit(f"[Dennis] ERROR: Helper not found: {helper_path_fs}")
 
-        helper_bytes = helper_path_fs.read_bytes()
-        helper_hash = sha256(helper_bytes).hexdigest()
+        if helper_path_fs.is_symlink() or not helper_path_fs.is_file():
+            raise ValueError(f"Unsupported helper file: {helper_path_fs}")
+        helper_dir = _snapshot_root / "helpers"
+        helper_dir.mkdir(exist_ok=True)
+        helper_bytes = helper_dir / str(len(helpers_output))
+        digest = sha256()
+        with helper_path_fs.open("rb") as source, helper_bytes.open("wb") as target:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                target.write(block)
+                digest.update(block)
+        helper_hash = digest.hexdigest()
         helper_id = helper_hash[:12]
 
         ext = helper_path_fs.suffix or ".txt"
         helper_name = f"helper_{helper_id}{ext}"
         helper_arc_path = f"helpers/{helper_name}"
 
+        if helper_id in helper_hashes and helper_hashes[helper_id] != helper_hash:
+            raise ValueError("Conflicting helper identifiers")
+        helper_hashes[helper_id] = helper_hash
         if helper_id not in seen_helper_ids:
             helpers_output.append({
                 "id": helper_id,
@@ -497,6 +587,22 @@ def pack_dex(
     # --------------------------------------------------------
 
     payload_hash = canonical_hash(json.loads(payload_bytes))
+
+    # Capture optional metadata before calculating identity; reuse these bytes.
+    spec_candidates = list(root_dir.glob("spec-*.json"))
+    spec_bytes = None
+    if spec_candidates:
+        latest_spec = max(spec_candidates, key=lambda p: p.stat().st_mtime)
+        spec_bytes = _snapshot_root / "spec.json"
+        with latest_spec.open("rb") as source, spec_bytes.open("xb") as destination:
+            shutil.copyfileobj(source, destination, 1024 * 1024)
+    scope_json = ({"version": 1, "generated": True, "canonical_source": ".dexscope",
+                   "active": sorted(scope_snapshot["active"]),
+                   "inactive": sorted(scope_snapshot["inactive"]),
+                   "comments": scope_snapshot["comments"]}
+                  if scope_snapshot is not None else None)
+    scope_bytes = (json.dumps(scope_json, indent=2, ensure_ascii=False).encode("utf-8")
+                   if scope_json is not None else None)
 
     # --------------------------------------------------------
     # Lineage determination (CRITICAL)
@@ -524,10 +630,37 @@ def pack_dex(
         # ROOT artifact
         lineage = build_root_lineage(payload_hash)
 
-    if lineage["lineage_id"]:
-        print("[Dennis] Lineage type:", lineage["type"])
-        print("[Dennis] Lineage ID:", lineage["lineage_id"])
-        print("[Dennis] Parent:", lineage["parent"])
+    from dennis.dex.identity import IDENTITY_DOMAIN, canonical_dex_identity, canonical_member_inventory
+    inventory_members = []
+    for file_path in files_to_pack:
+        relative = file_path.relative_to(_snapshot_root / "files").as_posix()
+        inventory_members.append((f"payload/files/{relative}", file_path))
+    inventory_members.extend((f"payload/{helper['path']}", helper['content']) for helper in helpers_output)
+    if spec_bytes is not None:
+        inventory_members.append(("meta/spec.json", spec_bytes))
+    if scope_bytes is not None:
+        inventory_members.append(("meta/dexscope.json", scope_bytes))
+    if force_detached:
+        raise ValueError("Detached lineage is not supported by the DEX v2 identity contract")
+    if parent_manifest:
+        parent_identity = parent_manifest.get("identity", {}).get("value")
+        if parent_manifest.get("meta", {}).get("version") != 2 or not parent_identity:
+            raise ValueError("DEX v2 requires a verified v2 parent identity")
+        lineage["parent"] = parent_identity
+    core_identity = canonical_dex_identity(
+        payload_hash, payload_type, canonical_member_inventory(inventory_members),
+        lineage["type"], lineage.get("parent"),
+        lineage["lineage_id"] if lineage["type"] == "derived" else None,
+    )
+    if lineage["type"] == "root":
+        lineage["lineage_id"] = core_identity
+
+    print("[Dennis] Lineage type:", lineage["type"])
+    print("[Dennis] Root lineage identity:", lineage["lineage_id"])
+    if lineage["parent"] is not None:
+        print("[Dennis] Verified parent core identity:", lineage["parent"])
+    else:
+        print("[Dennis] Parent: None")
 
     manifest = build_manifest(
         payload_hash_value=payload_hash,
@@ -536,6 +669,8 @@ def pack_dex(
         regions=regions_manifest,
     )
 
+    manifest["meta"]["version"] = 2
+    manifest["identity"] = {"algorithm": "sha256", "version": IDENTITY_DOMAIN, "value": core_identity}
     validate_lineage_structure(manifest)
 
     manifest_bytes = json.dumps(
@@ -551,7 +686,7 @@ def pack_dex(
     # Tar creation
     # --------------------------------------------------------
 
-    tar_buffer = io.BytesIO()
+    tar_buffer = tempfile.TemporaryFile(dir=_snapshot_root)
 
     with tarfile.open(fileobj=tar_buffer, mode="w") as tar:
 
@@ -583,14 +718,13 @@ def pack_dex(
                 if file_path.name.endswith(".dex"):
                     continue
 
-                rel_path = file_path.relative_to(root_dir)
+                rel_path = file_path.relative_to(_snapshot_root / "files")
 
-                data = file_path.read_bytes()
-
-                arcname = f"payload/files/{rel_path}"
-
-                ti = _tarinfo_for_bytes(arcname, data)
-                tar.addfile(ti, io.BytesIO(data))
+                arcname = f"payload/files/{rel_path.as_posix()}"
+                ti = _tarinfo_for_bytes(arcname, b"")
+                ti.size = file_path.stat().st_size
+                with file_path.open("rb") as source:
+                    tar.addfile(ti, source)
         
         # ----------------------------------------
         # payload/helpers/
@@ -600,8 +734,10 @@ def pack_dex(
             arcname = f"payload/{helper['path']}"
             data = helper["content"]
 
-            ti = _tarinfo_for_bytes(arcname, data)
-            tar.addfile(ti, io.BytesIO(data))
+            ti = _tarinfo_for_bytes(arcname, b"")
+            ti.size = data.stat().st_size
+            with data.open("rb") as source:
+                tar.addfile(ti, source)
 
         # ----------------------------------------
         # manifest.json
@@ -614,19 +750,12 @@ def pack_dex(
         # OPTIONAL: embed spec.json (meta layer)
         # ----------------------------------------
 
-        spec_candidates = list(payload_path.parent.glob("spec-*.json"))
-        
-        if spec_candidates:
+        if spec_bytes is not None:
 
-            latest_spec = max(spec_candidates, key=lambda p: p.stat().st_mtime)
-
-            if len(spec_candidates) > 1:
-                print(f"[Dennis] Multiple spec files detected, using latest → {latest_spec}")
-
-            spec_bytes = latest_spec.read_bytes()
-
-            ti = _tarinfo_for_bytes("meta/spec.json", spec_bytes)
-            tar.addfile(ti, io.BytesIO(spec_bytes))
+            ti = _tarinfo_for_bytes("meta/spec.json", b"")
+            ti.size = spec_bytes.stat().st_size
+            with spec_bytes.open("rb") as source:
+                tar.addfile(ti, source)
 
             print(f"[Dennis] Embedded spec → {latest_spec}")
         
@@ -634,17 +763,7 @@ def pack_dex(
         # OPTIONAL: embed dexscope metadata
         # ----------------------------------------
 
-        scope_json = build_dexscope_json(
-            payload_path.parent
-        )
-
-        if scope_json is not None:
-
-            scope_bytes = json.dumps(
-                scope_json,
-                indent=2,
-                ensure_ascii=False
-            ).encode("utf-8")
+        if scope_bytes is not None:
 
             ti = _tarinfo_for_bytes(
                 "meta/dexscope.json",
@@ -660,14 +779,18 @@ def pack_dex(
                 "[Dennis] Embedded scope metadata"
             )
 
-    tar_bytes = tar_buffer.getvalue()
-
-    # --------------------------------------------------------
-    # gzip layer (deterministic)
-    # --------------------------------------------------------
-
-    with open(output_path, "wb") as f:
-        with gzip.GzipFile(fileobj=f, mode="wb", compresslevel=9, mtime=0) as gz:
-            gz.write(tar_bytes)
+    # Validate the finished temporary artifact before publishing it, without
+    # replacing an existing destination even if another process creates it.
+    from dennis.dex.importer import import_dex
+    tar_buffer.seek(0)
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".dennis-dex-", dir=output_path.parent) as temporary:
+            with gzip.GzipFile(fileobj=temporary, mode="wb", compresslevel=9, mtime=0, filename="") as gz:
+                shutil.copyfileobj(tar_buffer, gz, 1024 * 1024)
+            temporary.flush()
+            import_dex(temporary.name)
+            os.link(temporary.name, output_path)
+    finally:
+        tar_buffer.close()
 
     return output_path

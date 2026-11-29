@@ -30,7 +30,156 @@ def rehydrate_from_csv(changes):
     }
 
 
-def rehydrate(dex_path, output_dir: Path):
+
+def _populate_verified_members(members, output_dir, *, include_helpers=True):
+    import os
+    import shutil
+
+    output_dir = Path(output_dir)
+    root = output_dir.resolve()
+    targets = []
+    names = set()
+    for name, source in members.items():
+        if name.startswith("payload/files/"):
+            relative = name[len("payload/files/"):]
+        elif include_helpers and name.startswith("payload/helpers/"):
+            relative = "helpers/" + name[len("payload/helpers/"):]
+        else:
+            continue
+        target = output_dir / relative
+        resolved = target.resolve()
+        if not resolved.is_relative_to(root) or resolved in names:
+            raise ValueError("Unsafe or conflicting recovery destination")
+        names.add(resolved)
+        cursor = target
+        while cursor != output_dir.parent:
+            if cursor.is_symlink():
+                raise ValueError("Recovery destination contains a symbolic link")
+            cursor = cursor.parent
+        if target.exists():
+            raise FileExistsError(f"Recovery destination already exists: {target}")
+        targets.append((Path(relative), source))
+    # Exclusive creation and no-follow directory descriptors prevent
+    # a replaced symlink from redirecting a verified member.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(output_dir, flags)
+    try:
+        for relative, source in targets:
+            current = os.dup(root_fd)
+            try:
+                for component in relative.parts[:-1]:
+                    try:
+                        os.mkdir(component, 0o755, dir_fd=current)
+                    except FileExistsError:
+                        pass
+                    child = os.open(component, flags, dir_fd=current)
+                    os.close(current)
+                    current = child
+                fd = os.open(relative.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o644, dir_fd=current)
+                with os.fdopen(fd, "wb") as destination, source.open("rb") as verified:
+                    shutil.copyfileobj(verified, destination, 1024 * 1024)
+            finally:
+                os.close(current)
+    finally:
+        os.close(root_fd)
+
+
+def _publish_noreplace(parent_fd, staging_name, destination_name):
+    """Publish a sibling directory atomically without replacement on Linux."""
+    import ctypes
+    import errno
+    import os
+    import sys
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOTSUP, "Atomic no-replace recovery requires Linux")
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOTSUP, "renameat2 is unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(parent_fd, os.fsencode(staging_name), parent_fd, os.fsencode(destination_name), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination_name)
+
+
+def recover_verified_members(members, output_dir, *, include_helpers=True, extra_files=None):
+    """Prepare a private sibling and atomically publish to an absent destination.
+
+    Existing directories, including empty ones, are rejected: replacing them
+    would require deleting or changing a caller-owned directory.
+    """
+    import errno
+    import hashlib
+    import os
+    import secrets
+    import shutil
+    import sys
+
+    if not sys.platform.startswith("linux") or not Path("/proc/self/fd").is_dir():
+        raise OSError(errno.ENOTSUP, "Atomic recovery requires Linux and /proc/self/fd")
+    output = Path(os.path.abspath(output_dir))
+    if not output.name or output.name in (".", ".."):
+        raise ValueError("Recovery requires a new named destination")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(os.path.sep, flags)
+    stage = None
+    try:
+        for part in output.parent.parts[1:]:
+            child = os.open(part, flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child
+        try:
+            os.stat(output.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("Recovery requires an absent destination; existing directories are not merged")
+        for _ in range(100):
+            candidate = ".dennis-recovery-" + secrets.token_hex(16)
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=parent_fd)
+                stage = candidate
+                break
+            except FileExistsError:
+                continue
+        if stage is None:
+            raise FileExistsError("Cannot allocate private recovery staging directory")
+        stage_path = Path(f"/proc/self/fd/{parent_fd}") / stage
+        _populate_verified_members(members, stage_path, include_helpers=include_helpers)
+        for name, data in (extra_files or {}).items():
+            if Path(name).name != name or name in ("", ".", ".."):
+                raise ValueError("Unsafe generated recovery filename")
+            with (stage_path / name).open("xb") as target:
+                target.write(data)
+        # Compare the bytes actually staged with the verified source bytes.
+        for name, source in members.items():
+            if name.startswith("payload/files/"):
+                relative = name[len("payload/files/"):]
+            elif include_helpers and name.startswith("payload/helpers/"):
+                relative = "helpers/" + name[len("payload/helpers/"):]
+            else:
+                continue
+            hashes = []
+            for path in (source, stage_path / relative):
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for block in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(block)
+                hashes.append(digest.digest())
+            expected = getattr(members, "sha256", {}).get(name)
+            if hashes[0] != hashes[1] or (expected is not None and hashes[1].hex() != expected):
+                raise ValueError("Recovered member hash mismatch")
+        _publish_noreplace(parent_fd, stage, output.name)
+        stage = None
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, dir_fd=parent_fd)
+        os.close(parent_fd)
+
+def rehydrate(dex_path, output_dir: Path, *, plan_source_root=None):
     """
     Reconstruct filesystem from DEX artifact.
     v2:
@@ -44,12 +193,23 @@ def rehydrate(dex_path, output_dir: Path):
     if not dex_path.exists():
         raise FileNotFoundError(f"DEX not found: {dex_path}")
 
-    # ----------------------------------------
-    # Extract archive
-    # ----------------------------------------
+    # Keep the independently verified member files alive during recovery.
+    from dennis.dex.archive_reader import open_staged_archive
+    with open_staged_archive(dex_path) as (manifest, payload_bytes, members):
+        if manifest.get("meta", {}).get("version") in (1, 2):
+            if manifest.get("meta", {}).get("version") == 1 and not any(name.startswith("payload/files/") for name in members):
+                raise ValueError("Legacy plan-only recovery is unsupported until its destination paths can be validated safely")
+            extra_files = None
+            if plan_source_root is not None:
+                plan = json.loads(payload_bytes)
+                if not isinstance(plan.get("meta"), dict):
+                    plan["meta"] = {}
+                plan["meta"]["source_root"] = str(plan_source_root)
+                extra_files = {"rehydrated-plan.json": (json.dumps(plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8")}
+            recover_verified_members(members, output_dir, extra_files=extra_files)
+            return manifest, payload_bytes
 
-    with tarfile.open(dex_path, "r:gz") as tar:
-        tar.extractall(output_dir)
+    raise ValueError("Unsupported DEX format")
 
 
     payload_dir = output_dir / "payload"
