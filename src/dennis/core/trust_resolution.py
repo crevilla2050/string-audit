@@ -116,7 +116,9 @@ def _request(endpoint: str, payload: dict, timeout: float, config: TrustConfig |
     if config and config.client_certificate and config.client_key:
         context.load_cert_chain(str(config.client_certificate), str(config.client_key))
     try:
-        with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+        from dennis.commands.account import _RejectAuthRedirect
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _RejectAuthRedirect())
+        with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise ConnectionError("Trust service unavailable.") from exc

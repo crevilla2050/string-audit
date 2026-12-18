@@ -1,0 +1,388 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dennis.cli.result.v1",
+  "title": "Dennis generic CLI result v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "operation",
+    "ok"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dennis.cli.result.v1"
+    },
+    "operation": {
+      "enum": [
+        "generic.hash",
+        "generic.pack",
+        "generic.extract",
+        "generic.validate-plan",
+        "generic.validate-evidence",
+        "generic.inverse"
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "canonical_utf8": {
+      "type": "string"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "canonical_size": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "enum": [
+            "unsupported_profile",
+            "unsupported_contract",
+            "invalid_json",
+            "invalid_document",
+            "invalid_input",
+            "integrity_rejection",
+            "io_error",
+            "internal_error"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "incomplete"
+      ]
+    },
+    "digest_only": {
+      "const": true
+    },
+    "identity": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "raw_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "signature_status": {
+      "enum": [
+        "unsigned",
+        "valid",
+        "invalid"
+      ]
+    },
+    "trust_status": {
+      "const": "not_evaluated"
+    },
+    "plan_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "sha256"
+      ],
+      "properties": {
+        "profile": {
+          "enum": [
+            "legacy-json-v1",
+            "rfc8785-strict-v1"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "evidence_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "sha256"
+      ],
+      "properties": {
+        "profile": {
+          "enum": [
+            "legacy-json-v1",
+            "rfc8785-strict-v1"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "proposal_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "sha256"
+      ],
+      "properties": {
+        "profile": {
+          "enum": [
+            "legacy-json-v1",
+            "rfc8785-strict-v1"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "proposal_path": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.hash"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "profile",
+          "sha256",
+          "canonical_size"
+        ],
+        "not": {
+          "required": [
+            "error"
+          ]
+        },
+        "oneOf": [
+          {
+            "required": [
+              "canonical_utf8"
+            ],
+            "not": {
+              "required": [
+                "digest_only"
+              ]
+            }
+          },
+          {
+            "required": [
+              "digest_only"
+            ],
+            "not": {
+              "required": [
+                "canonical_utf8"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": false
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "then": {
+        "required": [
+          "error"
+        ],
+        "not": {
+          "required": [
+            "sha256"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "incomplete"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.inverse"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.pack"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "identity"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.extract"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "identity",
+          "raw_sha256",
+          "signature_status",
+          "trust_status"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      },
+      "then": {
+        "not": {
+          "required": [
+            "error"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.validate-plan"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "plan_identity"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.validate-evidence"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "plan_identity",
+          "evidence_identity"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "operation": {
+            "const": "generic.inverse"
+          }
+        },
+        "required": [
+          "ok",
+          "operation"
+        ]
+      },
+      "then": {
+        "required": [
+          "plan_identity",
+          "evidence_identity",
+          "proposal_identity",
+          "proposal_path",
+          "status"
+        ]
+      }
+    }
+  ],
+  "additionalProperties": false
+}

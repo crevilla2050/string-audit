@@ -8,6 +8,13 @@ import datetime
 
 def invert_plan(plan: dict) -> dict:
 
+    if not isinstance(plan, dict) or not isinstance(plan.get('meta', {}), dict):
+        raise ValueError('Plan and metadata must be objects')
+    if not isinstance(plan.get('changes', []), list):
+        raise ValueError('Plan changes must be an array')
+    if any(not isinstance(change, dict) for change in plan.get('changes', [])):
+        raise ValueError('Each plan change must be an object')
+
     new_plan = {}
 
     # --------------------------------------
@@ -41,6 +48,10 @@ def invert_plan(plan: dict) -> dict:
             })
             continue
 
+        if c.get("type", "replace") != "replace":
+            raise ValueError(f"Unsupported inversion operation: {c.get('type')}")
+        if "original" not in c or "replacement" not in c:
+            raise ValueError("Replacement inversion requires original and replacement")
         inv = dict(c)
 
         inv["original"], inv["replacement"] = c["replacement"], c["original"]
@@ -55,16 +66,114 @@ def invert_plan(plan: dict) -> dict:
     return new_plan
 
     
-def cmd_invert(path, stdout=False):
-    with open(path) as f:
-        plan = json.load(f)
+def _cmd_invert_generic(path, plan, stdout=False):
+    """Generate a deterministic generic recovery plan."""
+    import os
+    import tempfile
+    from pathlib import Path
 
-    inv = invert_plan(plan)
+    from dennis.generic.canonical import canonicalize
+    from dennis.generic.invert import invert_generic_plan
+
+    profile = "legacy-json-v1"
+    inverse = invert_generic_plan(plan, profile)
+
+    raw = json.dumps(
+        inverse,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+    canonical = canonicalize(raw, profile)
+    del raw
+
+    if stdout:
+        sys.stdout.write(canonical.decode("utf-8") + "\n")
+        return
+
+    target = Path(path)
+
+    if target.suffix == ".json":
+        target = target.with_suffix(".undo.json")
+    else:
+        target = target.with_name(target.name + ".undo.json")
+
+    temporary = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix="." + target.name + ".",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(canonical)
+            stream.write(b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        os.replace(temporary, target)
+
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+    print(f"Generated {target}")
+
+
+def cmd_invert(path, stdout=False):
+    try:
+        from dennis.generic.canonical import (
+            MAX_INPUT_BYTES,
+            canonicalize_with_value,
+        )
+
+        with open(path, "rb") as f:
+            raw = f.read(MAX_INPUT_BYTES + 1)
+
+        plan, canonical = canonicalize_with_value(
+            raw, "legacy-json-v1"
+        )
+        del raw, canonical
+        if not isinstance(plan, dict):
+            raise ValueError("Plan must be a JSON object")
+        if plan.get("schema") == "dennis.generic.plan.v1":
+            return _cmd_invert_generic(path, plan, stdout)
+
+        if "schema" in plan:
+            raise ValueError("Unsupported plan schema")
+
+        inv = invert_plan(plan)
+    except (ValueError, OSError, UnicodeError) as exc:
+        raise SystemExit(
+            f"[Dennis] Inversion rejected: {exc}. "
+            "Generate a new plan using the current version."
+        ) from None
 
     if stdout:
         dump_json(inv, sys.stdout)
     else:
-        out = path.replace(".json", ".undo.json")
-        with open(out, "w") as f:
-            dump_json(inv, f)
+        import os
+        import tempfile
+        from pathlib import Path
+
+        source = Path(path)
+        out = (source.with_suffix(".undo.json") if source.suffix == ".json"
+               else source.with_name(source.name + ".undo.json"))
+        if out.resolve() == source.resolve() or (out.exists() and os.path.samefile(source, out)):
+            raise SystemExit("[Dennis] Inversion rejected: output aliases input")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=out.parent,
+                                             prefix="." + out.name + ".", delete=False) as f:
+                temporary = Path(f.name)
+                dump_json(inv, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporary, out)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
         print(f"Generated {out}")

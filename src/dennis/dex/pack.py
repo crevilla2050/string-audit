@@ -406,7 +406,15 @@ def pack_dex(
     payload_path = Path(payload_path)
     output_path = Path(output_path)
 
-    payload_obj = json.loads(payload_path.read_text())
+    from dennis.generic.opaque import OPAQUE_TYPE, MAX_ENVELOPE, validate_envelope
+    opaque = payload_type == OPAQUE_TYPE
+    if opaque:
+        with payload_path.open('rb') as source:
+            payload_obj = validate_envelope(source.read(MAX_ENVELOPE + 1))
+        if include_files:
+            raise ValueError("Opaque payloads cannot include project files")
+    else:
+        payload_obj = json.loads(payload_path.read_text())
 
     # A manifest passed by a caller is not proof that the parent archive is
     # intact. Re-import the actual parent before accepting its identity.
@@ -445,7 +453,7 @@ def pack_dex(
 
     files_to_pack = []
     regions_manifest = None
-    scope_snapshot = load_dexscope(root_dir)
+    scope_snapshot = None if opaque else load_dexscope(root_dir)
     if scope_snapshot is not None:
         for key in ("active", "inactive"):
             scope_snapshot[key] = [
@@ -481,98 +489,99 @@ def pack_dex(
             files_to_pack,
         )
 
-    # --------------------------------------------------------
-    # Normalize helpers (v1 → v2)
-    # --------------------------------------------------------
-
-    
     helpers_output = []
+    if not opaque:
+        # --------------------------------------------------------
+        # Normalize helpers (v1 → v2)
+        # --------------------------------------------------------
 
-    legacy_helpers = payload_obj.get("patches", {}).get("helpers", [])
-
-    existing_helpers = {
-        (ch.get("helper_id"), ch.get("file"), ch.get("line"))
-        for ch in payload_obj.get("changes", [])
-        if ch.get("type") == "helper"
-    }
-
-    seen_helper_ids = set()
-    helper_hashes = {}
-
-    for ch in payload_obj.get("changes", []):
-        if ch.get("type") == "helper":
-            ref = ch.get("helper_ref")
-
-            if ref and not ref.startswith("helpers/"):
-                ch["helper_ref"] = f"helpers/{Path(ref).name}"
-
-
-    # remove legacy helpers (important)
-    if "patches" in payload_obj:
-        payload_obj["patches"].pop("helpers", None)
     
-    payload_obj["meta"] = {
-        "operation": payload_obj.get("meta", {}).get("operation", "plan"),
-        **({"parent_binding": binding} if binding is not None else {}),
-    }
 
-    # --------------------------------------------------------
-    # NEW: process helpers from changes[] (v2 system)
-    # --------------------------------------------------------
+        legacy_helpers = payload_obj.get("patches", {}).get("helpers", [])
 
-    for ch in payload_obj.get("changes", []):
-        if ch.get("type") != "helper":
-            continue
+        existing_helpers = {
+            (ch.get("helper_id"), ch.get("file"), ch.get("line"))
+            for ch in payload_obj.get("changes", [])
+            if ch.get("type") == "helper"
+        }
 
-        helper_source = ch.get("helper_source")
+        seen_helper_ids = set()
+        helper_hashes = {}
+
+        for ch in payload_obj.get("changes", []):
+            if ch.get("type") == "helper":
+                ref = ch.get("helper_ref")
+
+                if ref and not ref.startswith("helpers/"):
+                    ch["helper_ref"] = f"helpers/{Path(ref).name}"
 
 
-        if helper_source:
-            helper_path_fs = (payload_path.parent / helper_source).resolve()
-        else:
+        # remove legacy helpers (important)
+        if "patches" in payload_obj:
+            payload_obj["patches"].pop("helpers", None)
+    
+        payload_obj["meta"] = {
+            "operation": payload_obj.get("meta", {}).get("operation", "plan"),
+            **({"parent_binding": binding} if binding is not None else {}),
+        }
+
+        # --------------------------------------------------------
+        # NEW: process helpers from changes[] (v2 system)
+        # --------------------------------------------------------
+
+        for ch in payload_obj.get("changes", []):
+            if ch.get("type") != "helper":
+                continue
+
             helper_source = ch.get("helper_source")
 
-            if not helper_source:
-                raise SystemExit("[Dennis] ERROR: helper_source missing in plan")
-            helper_path_fs = (payload_path.parent / helper_source).resolve()
+
+            if helper_source:
+                helper_path_fs = (payload_path.parent / helper_source).resolve()
+            else:
+                helper_source = ch.get("helper_source")
+
+                if not helper_source:
+                    raise SystemExit("[Dennis] ERROR: helper_source missing in plan")
+                helper_path_fs = (payload_path.parent / helper_source).resolve()
             
 
-        # print("[DEBUG] resolving helper:", helper_path_fs)
+            # print("[DEBUG] resolving helper:", helper_path_fs)
 
-        if not helper_path_fs.exists():
-            raise SystemExit(f"[Dennis] ERROR: Helper not found: {helper_path_fs}")
+            if not helper_path_fs.exists():
+                raise SystemExit(f"[Dennis] ERROR: Helper not found: {helper_path_fs}")
 
-        if helper_path_fs.is_symlink() or not helper_path_fs.is_file():
-            raise ValueError(f"Unsupported helper file: {helper_path_fs}")
-        helper_dir = _snapshot_root / "helpers"
-        helper_dir.mkdir(exist_ok=True)
-        helper_bytes = helper_dir / str(len(helpers_output))
-        digest = sha256()
-        with helper_path_fs.open("rb") as source, helper_bytes.open("wb") as target:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                target.write(block)
-                digest.update(block)
-        helper_hash = digest.hexdigest()
-        helper_id = helper_hash[:12]
+            if helper_path_fs.is_symlink() or not helper_path_fs.is_file():
+                raise ValueError(f"Unsupported helper file: {helper_path_fs}")
+            helper_dir = _snapshot_root / "helpers"
+            helper_dir.mkdir(exist_ok=True)
+            helper_bytes = helper_dir / str(len(helpers_output))
+            digest = sha256()
+            with helper_path_fs.open("rb") as source, helper_bytes.open("wb") as target:
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    target.write(block)
+                    digest.update(block)
+            helper_hash = digest.hexdigest()
+            helper_id = helper_hash[:12]
 
-        ext = helper_path_fs.suffix or ".txt"
-        helper_name = f"helper_{helper_id}{ext}"
-        helper_arc_path = f"helpers/{helper_name}"
+            ext = helper_path_fs.suffix or ".txt"
+            helper_name = f"helper_{helper_id}{ext}"
+            helper_arc_path = f"helpers/{helper_name}"
 
-        if helper_id in helper_hashes and helper_hashes[helper_id] != helper_hash:
-            raise ValueError("Conflicting helper identifiers")
-        helper_hashes[helper_id] = helper_hash
-        if helper_id not in seen_helper_ids:
-            helpers_output.append({
-                "id": helper_id,
-                "path": helper_arc_path,
-                "content": helper_bytes
-            })
-            seen_helper_ids.add(helper_id)
+            if helper_id in helper_hashes and helper_hashes[helper_id] != helper_hash:
+                raise ValueError("Conflicting helper identifiers")
+            helper_hashes[helper_id] = helper_hash
+            if helper_id not in seen_helper_ids:
+                helpers_output.append({
+                    "id": helper_id,
+                    "path": helper_arc_path,
+                    "content": helper_bytes
+                })
+                seen_helper_ids.add(helper_id)
 
-        # normalize plan
-        ch["helper_id"] = helper_id
-        ch["helper_ref"] = helper_arc_path
+            # normalize plan
+            ch["helper_id"] = helper_id
+            ch["helper_ref"] = helper_arc_path
         
 
     payload_bytes = json.dumps(
@@ -581,6 +590,7 @@ def pack_dex(
         separators=(",", ":"),
         ensure_ascii=False
     ).encode("utf-8")
+    del payload_obj
 
     # --------------------------------------------------------
     # Hash
@@ -589,7 +599,7 @@ def pack_dex(
     payload_hash = canonical_hash(json.loads(payload_bytes))
 
     # Capture optional metadata before calculating identity; reuse these bytes.
-    spec_candidates = list(root_dir.glob("spec-*.json"))
+    spec_candidates = [] if opaque else list(root_dir.glob("spec-*.json"))
     spec_bytes = None
     if spec_candidates:
         latest_spec = max(spec_candidates, key=lambda p: p.stat().st_mtime)

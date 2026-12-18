@@ -1,0 +1,539 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:dennis:proposed:evidence:v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "plan_identity",
+    "execution_id",
+    "outcomes",
+    "metadata"
+  ],
+  "properties": {
+    "schema": {
+      "const": "dennis.generic.evidence.v1"
+    },
+    "plan_identity": {
+      "type": "object",
+      "required": [
+        "profile",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "enum": [
+            "legacy-json-v1",
+            "rfc8785-strict-v1"
+          ]
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "execution_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation_id",
+          "status",
+          "actual_sequence",
+          "preconditions_observed",
+          "postconditions_observed",
+          "created_object_identity",
+          "metadata"
+        ],
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "failed",
+              "unattempted",
+              "unresolved"
+            ]
+          },
+          "actual_sequence": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "preconditions_observed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "presence"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "presence": {
+                  "enum": [
+                    "present",
+                    "absent"
+                  ]
+                },
+                "object_type": {
+                  "enum": [
+                    "file",
+                    "directory",
+                    "other"
+                  ]
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "execution_created": {
+                  "type": "boolean"
+                },
+                "physical_identity": {
+                  "type": "object"
+                },
+                "metadata": {
+                  "type": "object"
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "presence": {
+                        "const": "present"
+                      }
+                    },
+                    "required": [
+                      "presence"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "object_type"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "presence": {
+                        "const": "absent"
+                      }
+                    },
+                    "required": [
+                      "presence"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "object_type"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "sha256"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "size"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "execution_created"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "physical_identity"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "object_type": {
+                        "const": "file"
+                      }
+                    },
+                    "required": [
+                      "object_type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "sha256",
+                      "size"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "postconditions_observed": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "presence"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "presence": {
+                  "enum": [
+                    "present",
+                    "absent"
+                  ]
+                },
+                "object_type": {
+                  "enum": [
+                    "file",
+                    "directory",
+                    "other"
+                  ]
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "execution_created": {
+                  "type": "boolean"
+                },
+                "physical_identity": {
+                  "type": "object"
+                },
+                "metadata": {
+                  "type": "object"
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "presence": {
+                        "const": "present"
+                      }
+                    },
+                    "required": [
+                      "presence"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "object_type"
+                    ]
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "presence": {
+                        "const": "absent"
+                      }
+                    },
+                    "required": [
+                      "presence"
+                    ]
+                  },
+                  "then": {
+                    "not": {
+                      "anyOf": [
+                        {
+                          "required": [
+                            "object_type"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "sha256"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "size"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "execution_created"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "physical_identity"
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "object_type": {
+                        "const": "file"
+                      }
+                    },
+                    "required": [
+                      "object_type"
+                    ]
+                  },
+                  "then": {
+                    "required": [
+                      "sha256",
+                      "size"
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "created_object_identity": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path",
+                  "presence"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "presence": {
+                    "enum": [
+                      "present",
+                      "absent"
+                    ]
+                  },
+                  "object_type": {
+                    "enum": [
+                      "file",
+                      "directory",
+                      "other"
+                    ]
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "execution_created": {
+                    "type": "boolean"
+                  },
+                  "physical_identity": {
+                    "type": "object"
+                  },
+                  "metadata": {
+                    "type": "object"
+                  }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "presence": {
+                          "const": "present"
+                        }
+                      },
+                      "required": [
+                        "presence"
+                      ]
+                    },
+                    "then": {
+                      "required": [
+                        "object_type"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "presence": {
+                          "const": "absent"
+                        }
+                      },
+                      "required": [
+                        "presence"
+                      ]
+                    },
+                    "then": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "object_type"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "sha256"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "size"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "execution_created"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "physical_identity"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "object_type": {
+                          "const": "file"
+                        }
+                      },
+                      "required": [
+                        "object_type"
+                      ]
+                    },
+                    "then": {
+                      "required": [
+                        "sha256",
+                        "size"
+                      ]
+                    }
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metadata": {
+            "type": "object"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "completed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "actual_sequence": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "preconditions_observed": {
+                  "minItems": 1
+                },
+                "postconditions_observed": {
+                  "minItems": 1
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "enum": [
+                    "failed",
+                    "unattempted",
+                    "unresolved"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "actual_sequence": {
+                  "type": "null"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "unattempted"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "preconditions_observed": {
+                  "maxItems": 0
+                },
+                "postconditions_observed": {
+                  "maxItems": 0
+                },
+                "created_object_identity": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "type": "object"
+    }
+  }
+}

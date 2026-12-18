@@ -219,7 +219,7 @@ import subprocess
 
 def command_diff():
     import tempfile, json, os, requests
-    from dennis.forge.config import load_config
+    from dennis.forge.config import load_config, session_token_for
     
 
     # ----------------------------------------
@@ -235,9 +235,9 @@ def command_diff():
     # 2. LOAD CONFIG
     # ----------------------------------------
     config = load_config()
-    token = config.get("auth", {}).get("token")
     api_prefix = config.get("api_prefix", "")
     server = config.get("server")
+    token = session_token_for(config, server)
 
     if not token:
         raise SystemExit("Not authenticated. Run: dennis login")
@@ -264,14 +264,16 @@ def command_diff():
                 "Authorization": f"Bearer {token}"
             }
 
-            resp = requests.post(url, headers=headers, files=files)
+            resp = requests.post(url, headers=headers, files=files, allow_redirects=False, timeout=30)
 
         if resp.status_code not in (200, 201):
-            raise SystemExit(f"Upload failed: {resp.text}")
+            raise SystemExit("Upload failed")
 
         result = resp.json()
         print("✔ Diff artifact created:", result.get("artifact_hash"))
 
+    except Exception:
+        raise SystemExit("Upload failed") from None
     finally:
         os.remove(tmp_path)
 
@@ -545,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="Forged slowly. Built for trust.",
         formatter_class=argparse.RawTextHelpFormatter
     )
+    parser.add_argument("--offline-mode", action="store_true", help="Perform logout locally without contacting the server (logout only)")
     parser.add_argument(
         "-v", "--version",
         action="store_true",
@@ -592,7 +595,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     Execution:
     rehydrate  restore project context from artifact
-    apply      preview plan (file mutation unavailable in 0.9.4.1)
+    apply      preview plan (file mutation unavailable in 0.9.4.2)
     """
 
     parser.add_argument(
@@ -608,6 +611,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
     sub = parser.add_subparsers(dest="command")
+    from dennis.generic.cli import register as register_generic
+    register_generic(sub)
 
 
     # --------------------------------------------------------
@@ -945,13 +950,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     rehydrate.add_argument(
         "--out",
-        default=".",
-        help="Output directory (default: current directory)"
+        required=True,
+        help="New output directory (must not already exist)"
     )
 
     rehydrate.add_argument(
         "--set-source-path",
-        help="Project root for resolving relative transformation paths (default: current directory)"
+        help="Project root for resolving transformation paths (default: output directory)"
     )
 
     # VALIDATE
@@ -983,6 +988,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull_cmd.add_argument("hash", help="Full artifact hash")
     
     add_remote_argument(pull_cmd)
+    pull_cmd.set_defaults(remote=None)
 
     register_qr_commands(sub)
 
@@ -1069,6 +1075,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     publish_cmd.add_argument("artifact", help="Path to artifact.dex")
     add_remote_argument(publish_cmd)
+    publish_cmd.set_defaults(remote=None)
 
     # INSPECT
     inspect_cmd = sub.add_parser("inspect", help="Inspect artifact metadata")
@@ -1237,9 +1244,9 @@ def build_parser() -> argparse.ArgumentParser:
     # apply
     apply_cmd = sub.add_parser(
         "apply",
-        help="Preview a plan; file-mutating apply is unavailable in 0.9.4.1",
+        help="Preview a plan; file-mutating apply is unavailable in 0.9.4.2",
         description=("Preview a plan without changing files. Confirmed file-mutating apply is "
-                     "temporarily unavailable in 0.9.4.1; transactional transformation "
+                     "temporarily unavailable in 0.9.4.2; transactional transformation "
                      "execution is planned for 0.9.5.")
     )
     apply_cmd.add_argument("plan", help="Path to a JSON transformation plan")
@@ -1409,21 +1416,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     global Path, json
-    from dennis.forge.config import load_config
+    from dennis.forge.config import load_config, session_token_for
 
     parser = build_parser()
     args = parser.parse_args()
+    if args.offline_mode and args.command != "logout":
+        parser.error("--offline-mode currently supports logout only")
     if args.version:
         from dennis import __version__
         print(f"dennis {__version__}")
         return
+    if args.command == "generic":
+        from dennis.generic.cli import run as run_generic
+        raise SystemExit(run_generic(args))
 
     env_cfg = get_env_config()
     file_cfg = load_config()
     
 
     server = (
-        getattr(args, "server", None)
+        (getattr(args, "remote", None) if args.command in {"publish", "pull"} else None)
+        or getattr(args, "server", None)
         or env_cfg.get("server")
         or file_cfg.get("server")
     )
@@ -1444,7 +1457,14 @@ def main() -> None:
 
         from dennis.dex.validate import validate_dex_file
 
-        results = validate_dex_file(args.path, signature_files=args.signature_file)
+        import sys
+        import tarfile
+        import zlib
+        try:
+            results = validate_dex_file(args.path, signature_files=args.signature_file)
+        except (ValueError, OSError, EOFError, KeyError, TypeError, tarfile.TarError, zlib.error):
+            print("[FAIL] Artifact validation failed", file=sys.stderr)
+            raise SystemExit(1) from None
 
         print("\n[ Dennis Validate ]\n")
 
@@ -2382,138 +2402,167 @@ def main() -> None:
         if not artifact_path.exists():
             raise SystemExit(f"Artifact not found: {artifact_path}")
 
-        # ----------------------------------------
-        # 1. VALIDATE PLAN
-        # ----------------------------------------
-        print("[Dennis] Validating plan...")
+        import tempfile
+        import shutil
+        import hashlib
+        from dennis.dex.importer import import_dex
+        from dennis.core.hash import canonical_hash
 
-        vp = subprocess.run(
-            ["dennis", "validate-plan", str(artifact_path)],
-            capture_output=True,
-            text=True
-        )
+        # All verification and upload read this operation-owned private snapshot.
+        with tempfile.TemporaryDirectory(prefix="dennis-publish-") as directory:
+            snapshot_path = Path(directory) / "artifact.dex"
+            try:
+                with artifact_path.open("rb") as source, snapshot_path.open("xb") as target:
+                    shutil.copyfileobj(source, target, length=65536)
+                snapshot_path.chmod(0o400)
+                with snapshot_path.open("rb") as snapshot:
+                    snapshot_digest = hashlib.file_digest(snapshot, "sha256").hexdigest()
+                manifest, payload = import_dex(snapshot_path)
+                expected_hash = canonical_hash(json.loads(payload))
+                if expected_hash != manifest.get("payload", {}).get("hash", {}).get("value"):
+                    raise ValueError("payload hash mismatch")
+            except Exception:
+                raise SystemExit("Artifact verification failed") from None
 
-        if vp.returncode != 0:
-            print(vp.stderr)
-            raise SystemExit("validate-plan failed")
+            # ----------------------------------------
+            # 1. VALIDATE PLAN
+            # ----------------------------------------
+            print("[Dennis] Validating plan...")
 
-        vp_json = json.loads(vp.stdout)
+            vp = subprocess.run(
+                ["dennis", "validate-plan", str(snapshot_path)],
+                capture_output=True,
+                text=True
+            )
 
-        if not vp_json.get("valid"):
-            print(json.dumps(vp_json, indent=2))
-            raise SystemExit("❌ Plan validation failed")
+            if vp.returncode != 0:
+                print(vp.stderr)
+                raise SystemExit("validate-plan failed")
 
-        print("✔ Plan valid")
+            vp_json = json.loads(vp.stdout)
 
-        # ----------------------------------------
-        # 2. VERIFY SIGNATURE
-        # ----------------------------------------
-        print("[Dennis] Verifying artifact...")
+            if not vp_json.get("valid"):
+                print(json.dumps(vp_json, indent=2))
+                raise SystemExit("❌ Plan validation failed")
 
-        vf = subprocess.run(
-            ["dennis", "dex", "verify", str(artifact_path)],
-            capture_output=True,
-            text=True
-        )
+            print("✔ Plan valid")
 
-        if vf.returncode != 0:
-            print(vf.stderr)
-            raise SystemExit("verify failed")
+            # ----------------------------------------
+            # 2. VERIFY SIGNATURE
+            # ----------------------------------------
+            print("[Dennis] Verifying artifact...")
 
-        vf_json = json.loads(vf.stdout)
+            vf = subprocess.run(
+                ["dennis", "dex", "verify", str(snapshot_path)],
+                capture_output=True,
+                text=True
+            )
 
-        if not vf_json.get("verified"):
-            print(json.dumps(vf_json, indent=2))
-            raise SystemExit("❌ Artifact is not properly signed")
+            if vf.returncode != 0:
+                print(vf.stderr)
+                raise SystemExit("verify failed")
 
-        print("✔ Signature valid")
+            vf_json = json.loads(vf.stdout)
 
-        # ----------------------------------------
-        # 3. LOAD CONFIG (AUTH)
-        # ----------------------------------------
-        config = load_config()
-        token = config.get("auth", {}).get("token")
-        
-        if not server:
-            raise SystemExit("No server configured")
+            if not vf_json.get("verified") or not vf_json.get("accepted"):
+                raise SystemExit("Artifact signature or trust verification failed")
 
-        if not token:
-            raise SystemExit("Not authenticated. Please run: dennis login")
-
-        # url = server.rstrip("/") + api_prefix + "/artifacts/upload"
-        url = server.rstrip("/") + api_prefix + "/artifacts"
-        
-        
-        # ----------------------------------------
-        # 4 & 5: BUILD MULTIPART REQUEST
-        # ----------------------------------------
-
-        url = f"{server.rstrip('/')}{api_prefix}/artifacts"
-        # print("DEBUG URL:", url)
-
-        try:
-            with open(artifact_path, "rb") as f:
-                files = {
-                    "file": (artifact_path.name, f, "application/octet-stream")
-                }
-
-                headers = {
-                    "Authorization": f"Bearer {token}"
-                }
-
-                resp = requests.post(url, headers=headers, files=files)
-
-            if resp.status_code not in (200, 201):
-                raise SystemExit(f"Upload failed: {resp.text}")
-
-            result = resp.json()
-
-        except Exception as e:
-            raise SystemExit(f"Upload failed: {str(e)}")
-
-        # ----------------------------------------
-        # 6. OUTPUT
-        # ----------------------------------------
-        status = result.get("status")
-        artifact_hash = result.get("artifact_hash")
-
-        if status == "exists":
-            print("⚠ Artifact already exists with following hash:")
-            print(f"  {artifact_hash}")
-            return
-
-        elif status == "ok":
-            print(f"✔ Published artifact → {artifact_hash}")
-
-        else:
-            # fallback safety
-            print(f"✔ Published artifact → {artifact_hash}")
+            print("✔ Signature and trust verified")
+            import re
+            config = load_config()
+            token = session_token_for(config, server)
+            if not token:
+                raise SystemExit("Not authenticated for the selected server")
+            url = f"{server.rstrip('/')}{api_prefix}/artifacts"
+            try:
+                with snapshot_path.open("rb") as artifact_file:
+                    if hashlib.file_digest(artifact_file, "sha256").hexdigest() != snapshot_digest:
+                        raise ValueError("snapshot changed")
+                    artifact_file.seek(0)
+                    response = requests.post(
+                        url, headers={"Authorization": f"Bearer {token}"},
+                        files={"file": (artifact_path.name, artifact_file, "application/octet-stream")},
+                        allow_redirects=False, timeout=30,
+                    )
+                if response.status_code not in (200, 201):
+                    raise ValueError("request rejected")
+                envelope = response.json()
+                if not isinstance(envelope, dict) or not isinstance(envelope.get("data"), dict) or not isinstance(envelope.get("meta"), dict):
+                    raise ValueError("invalid response")
+                if envelope["meta"].get("restricted") is not False:
+                    raise ValueError("restricted response")
+                result = envelope["data"]
+                status, artifact_hash = result.get("status"), result.get("artifact_hash")
+                if status not in {"ingested", "exists", "ok"} or not isinstance(artifact_hash, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", artifact_hash):
+                    raise ValueError("invalid response")
+                artifact_hash = artifact_hash.lower()
+                if artifact_hash != expected_hash:
+                    raise ValueError("artifact identity mismatch")
+            except Exception:
+                raise SystemExit("Artifact publication failed") from None
+            if status == "exists":
+                print(f"Artifact already exists → {artifact_hash}")
+            else:
+                print(f"✔ Published artifact → {artifact_hash}")
 
     # --------------------------------------------------------
     # PULL
     # --------------------------------------------------------
     elif args.command == "pull":
-        import urllib.request
+        import re
+        import tempfile
+        import os
+        import json
+        from urllib.parse import urlsplit
+        from dennis.dex.importer import import_dex
+        from dennis.core.hash import canonical_hash
 
-        artifact_hash = args.hash.strip()
-
-        if len(artifact_hash) != 64:
-            raise SystemExit("Error: full artifact hash required (64 hex chars)")
-
-        url = args.remote.rstrip("/") + api_prefix + f"/artifacts/{artifact_hash}"
-        # print("DEBUG URL:", url)
-        with urllib.request.urlopen(url) as resp:
-            data = resp.read()
-            disposition = resp.headers.get("Content-Disposition")
-
-        if disposition and "filename=" in disposition:
-            filename = disposition.split("filename=")[1].strip('"')
-        else:
-            filename = f"{artifact_hash}.dex"
-
-        Path(filename).write_bytes(data)
-
-        print(f"Downloaded → {filename}")
+        artifact_hash = args.hash.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", artifact_hash):
+            raise SystemExit("Error: full lowercase artifact hash required (64 hex chars)")
+        try:
+            parsed = urlsplit(server)
+            parsed.port
+            if (not parsed.hostname or parsed.username is not None or parsed.password is not None
+                    or parsed.query or parsed.fragment or "\\" in server or any(c.isspace() for c in server)
+                    or (parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1", "::1"}))):
+                raise ValueError("invalid server")
+        except ValueError:
+            raise SystemExit("Secure server connection required") from None
+        token = session_token_for(load_config(), server)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        destination = Path(f"{artifact_hash}.dex")
+        temporary = None
+        try:
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError()
+            with requests.get(f"{server.rstrip('/')}{api_prefix}/artifacts/{artifact_hash}/download",
+                              headers=headers, allow_redirects=False, timeout=30, stream=True) as response:
+                if response.status_code != 200:
+                    raise ValueError("request rejected")
+                with tempfile.NamedTemporaryFile(prefix=".dennis-pull-", dir=".", delete=False) as output:
+                    temporary = Path(output.name)
+                    total = 0
+                    for chunk in response.iter_content(chunk_size=65536):
+                        total += len(chunk)
+                        if total > 100 * 1024 * 1024:
+                            raise ValueError("artifact too large")
+                        output.write(chunk)
+                    output.flush()
+                    os.fsync(output.fileno())
+            manifest, payload = import_dex(temporary)
+            payload_hash = canonical_hash(json.loads(payload))
+            if payload_hash != manifest.get("payload", {}).get("hash", {}).get("value") or payload_hash != artifact_hash:
+                raise ValueError("artifact identity mismatch")
+            os.link(temporary, destination, follow_symlinks=False)
+        except FileExistsError:
+            raise SystemExit("Destination already exists") from None
+        except Exception:
+            raise SystemExit("Artifact download or verification failed") from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        print(f"Downloaded → {destination}")
 
     # --------------------------------------------------------
     # ARCHITECTURE  
@@ -2653,10 +2702,21 @@ def main() -> None:
 
                     return
             from dennis.core.verification import analyze_signatures
-            from dennis.dex.importer import import_dex
+            from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
+            from dennis.generic.opaque import OPAQUE_TYPE
 
-            # Verify archive identity before using any embedded inspection data.
-            manifest, _, files = import_dex(path, include_members=True)
+            # Inspect only the small members actually used; do not capture an
+            # entire large opaque payload through the compatibility API.
+            with open_staged_archive(path) as (manifest, payload, paths):
+                files = {}
+                for name, member in paths.items():
+                    if name in {'meta/spec.json', 'meta/dexscope.json'} or name.startswith('signatures/'):
+                        if member.stat().st_size > MAX_JSON:
+                            raise ValueError('Inspection metadata exceeds size limit')
+                        files[name] = member.read_bytes()
+                if manifest.get('payload', {}).get('type') != OPAQUE_TYPE:
+                    files['payload/plan.json'] = payload
+            del payload
             from dennis.dex.sign import verify_manifest_signatures
             verified_details = verify_manifest_signatures(manifest, files)
             analysis = analyze_signatures(path, verified_results=[(d.get("key_id"), d.get("valid", False)) for d in verified_details])
@@ -3471,7 +3531,7 @@ def main() -> None:
         # --------------------------------------------------------
         # 2. IMPLICIT PARENT (context fallback)
         # --------------------------------------------------------
-        else:
+        elif not args.detached and ((payload.get("meta") or {}).get("parent_binding") or {}).get("kind") != "root":
             ctx = load_context()
 
             if ctx and ctx.get("last_artifact_path"):
@@ -3482,21 +3542,25 @@ def main() -> None:
                     parent_manifest, _ = import_dex(parent_path)
                 else:
                     print("[Dennis] Context parent not found, ignoring context")
+                    parent_path = None
             else:
                 print("[Dennis] No parent specified, creating root artifact")
 
         if args.parent and args.detached:
             raise SystemExit("[Dennis] Cannot use --parent and --detached together")
 
-        output = pack_dex(
-            payload_path=Path(args.payload),
-            output_path=Path(args.out),
-            payload_type=args.type,
-            parent_manifest=parent_manifest,
-            parent_path=parent_path,
-            force_detached=args.detached,
-            keep_generated_files=args.keep_generated_files
-        )
+        try:
+            output = pack_dex(
+                payload_path=Path(args.payload),
+                output_path=Path(args.out),
+                payload_type=args.type,
+                parent_manifest=parent_manifest,
+                parent_path=parent_path,
+                force_detached=args.detached,
+                keep_generated_files=args.keep_generated_files
+            )
+        except ValueError as exc:
+            raise SystemExit(f"[Dennis] Packaging rejected: {exc}") from None
 
         # --------------------------------------------------------
         # UPDATE CONTEXT
@@ -3579,20 +3643,23 @@ def main() -> None:
         from dennis.dex.importer import import_dex
 
         artifact = Path(args.artifact)
-        out_dir = Path(args.out)
+        out_dir = Path(args.out).expanduser().absolute()
         source_root = (
-            Path(args.set_source_path).expanduser().resolve()
+            Path(args.set_source_path).expanduser().absolute()
             if args.set_source_path
-            else Path.cwd().resolve()
+            else out_dir
         )
 
-        if not source_root.is_dir():
+        if source_root != out_dir and not source_root.is_dir():
             raise SystemExit(
                 f"[Dennis] Source path is not an existing directory: {source_root}"
             )
 
         # The generated plan is staged with recovered files before publication.
-        rehydrate(artifact, output_dir=out_dir, plan_source_root=source_root)
+        try:
+            rehydrate(artifact, output_dir=out_dir, plan_source_root=source_root)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"[Dennis] Recovery rejected: {exc}") from None
         print(f"Plan restored → {out_dir / 'rehydrated-plan.json'}")
 
     elif args.command == "apply":
@@ -3738,6 +3805,14 @@ def main() -> None:
 
         else:
             raise SystemExit("Unknown key command")
+
+    elif args.command == "totp":
+        if args.totp_command == "recover":
+            from dennis.commands.totp_recovery import handle_totp_recovery
+            handle_totp_recovery(args)
+        else:
+            from dennis.commands.totp_enrollment import handle_totp_enrollment
+            handle_totp_enrollment(args)
 
     elif args.command == "login":
         handle_login(args)

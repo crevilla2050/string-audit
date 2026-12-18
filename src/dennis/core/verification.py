@@ -1,9 +1,12 @@
 import sqlite3
-from dennis.core.keys import DB_PATH
+from dennis.core.keys import DB_PATH, init_db
 from dennis.dex.sign import verify_dex
 
 
 def is_key_trusted(key_id):
+    # Initialize through the established trust-store lifecycle. An empty store
+    # contains no trusted signers; initialization errors remain fail-closed.
+    init_db()
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 

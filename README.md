@@ -10,7 +10,7 @@
 Dennis Forge is an information-integrity system built around two complementary capabilities:
 
 1. **Discovery and state capture** — inspect supported targets and establish a structured, inspectable picture of their current state.
-2. **Controlled transformation** — describe intended changes in explicit, reviewable plans. File-mutating `dennis apply` execution is temporarily unavailable in 0.9.4.1.
+2. **Controlled transformation** — describe intended changes in explicit, reviewable plans. File-mutating `dennis apply` execution is temporarily unavailable in 0.9.4.2.
 
 The software-development workflow is the primary implemented application today. The underlying approach is intended to be useful anywhere information must be inspected, changed under controlled procedures, and traced afterward—but other domains require their own integrations and validation.
 
@@ -42,6 +42,12 @@ The transformation workflow supports:
 - preserving hashes, signatures, and lineage information where the artifact workflow provides them.
 
 The objective is controlled, reproducible change—not automation for its own sake.
+
+## Generic transformation plans
+
+Dennis supports generic declarative transformation plans with deterministic validation and canonical hashing. Supported plans can be inverted declaratively, and opaque DEX payloads can be packaged and recovered without interpreting their contents.
+
+A declared transformation is a description for review; generating, validating, packaging, or inverting a plan does not execute its file changes. Dennis operates locally as a standalone CLI and does not require Forge SaaS for these operations.
 
 ## DEX artifacts: the integrity bridge
 
@@ -101,7 +107,7 @@ Generate an inverse plan where supported:
 dennis invert rehydrated-plan.json
 ```
 
-In 0.9.4.1, confirmed `dennis apply` plans that would modify files are rejected. Transactional transformation execution is planned for 0.9.5. DEX identity, signatures, evidence, lineage, and recovery are unaffected. Generating an inverse plan does not execute or roll back changes.
+In 0.9.4.2, confirmed `dennis apply` plans that would modify files are rejected. Transactional transformation execution is not available in this release. DEX identity, signatures, evidence, lineage, and recovery are unaffected. Generating an inverse plan does not execute or roll back changes.
 
 ## Integrity, determinism, and lineage
 
@@ -156,7 +162,7 @@ Core commands include:
 - `dennis validate` — validate a plan schema;
 - `dennis export` — export projections;
 - `dennis rehydrate` — convert supported CSV input to canonical JSON;
-- `dennis apply` — preview a plan; file-mutating execution is unavailable in 0.9.4.1;
+- `dennis apply` — preview a plan; file-mutating execution is unavailable in 0.9.4.2;
 - `dennis invert` — generate an inverse transformation plan;
 - `dennis inspect` — inspect a DEX artifact.
 

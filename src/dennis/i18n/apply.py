@@ -311,7 +311,7 @@ def apply_plan(plan_path: Path, dry_run: bool = False, confirm: str | None = Non
     if confirm is None:
         print('\n[Dennis] PREVIEW MODE — no changes will be applied')
         print(f'Source root: {source_root}\nPayload hash: {payload_hash}\nShort hash:   {short_hash}')
-        print(f'Total changes: {len(changes)}\nTo apply: dennis apply {plan_path} --confirm {short_hash}')
+        print(f'Total changes: {len(changes)}\nFile-mutating apply is unavailable in Dennis 0.9.4.2.')
         return 0
     if not isinstance(confirm, str) or confirm != short_hash:
         raise SystemExit('[Dennis] ERROR: Confirmation hash mismatch')
@@ -319,6 +319,9 @@ def apply_plan(plan_path: Path, dry_run: bool = False, confirm: str | None = Non
         raise SystemExit('[Dennis] Helper deletion and artifact clean/isolate are disabled: secure containment is not implemented')
     if not isinstance(changes, list):
         raise SystemExit('[Dennis] Invalid apply changes')
+
+    if changes and not dry_run:
+        raise SystemExit('[Dennis] File-mutating apply is unavailable in Dennis 0.9.4.2')
 
     entries = {}
     root_fd = None

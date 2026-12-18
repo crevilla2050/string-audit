@@ -327,7 +327,9 @@ def _validate_path(path, signature_files, trusted_head, authorized_actors, is_xd
 
         def __getitem__(self, name):
             member = self.paths[name]
-            if member.stat().st_size > MAX_JSON:
+            from dennis.generic.opaque import OPAQUE_TYPE, MAX_ENVELOPE
+            limit = MAX_ENVELOPE if name == 'payload/plan.json' and manifest.get('payload', {}).get('type') == OPAQUE_TYPE else MAX_JSON
+            if member.stat().st_size > limit:
                 raise ValueError(f"Validation metadata exceeds size limit: {name}")
             return member.read_bytes()
 

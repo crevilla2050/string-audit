@@ -2,7 +2,8 @@ import json
 import urllib.request
 import requests
 from pathlib import Path
-from dennis.forge.config import load_config
+from dennis.forge.config import load_config, session_token_for
+from dennis.commands.account import _RejectAuthRedirect
 
 
 """
@@ -17,15 +18,17 @@ def projects_list(server, api_prefix, token):
         "Authorization": f"Bearer {token}"
     }
 
-    r = requests.get(
-        f"{server}{api_prefix}/projects",
-        headers=headers,
-        timeout=30
-    )
-
-    r.raise_for_status()
-
-    payload = r.json()
+    try:
+        r = requests.get(
+            f"{server}{api_prefix}/projects",
+            headers=headers,
+            timeout=30, allow_redirects=False
+        )
+        if not 200 <= r.status_code < 300:
+            raise ValueError("request rejected")
+        payload = r.json()
+    except Exception:
+        raise SystemExit("Project request failed") from None
 
     if not payload:
         print("No projects found.")
@@ -47,7 +50,9 @@ def projects_deleted(server, api_prefix, token):
     req.add_header("Authorization", f"Bearer {token}")
 
     try:
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.build_opener(_RejectAuthRedirect()).open(req, timeout=30) as res:
+            if not 200 <= res.status < 300:
+                raise ValueError("request rejected")
             data = json.loads(res.read().decode())
 
         if not data:
@@ -57,8 +62,8 @@ def projects_deleted(server, api_prefix, token):
         for p in data:
             print(f"{p['uuid_project']}  {p['name']}")
 
-    except Exception as e:
-        print("Error:", e)
+    except Exception:
+        raise SystemExit("Project request failed") from None
 
 def projects_restore(server, api_prefix, token, project_id, with_artifacts=False, no_artifacts=False):
 
@@ -76,14 +81,15 @@ def projects_restore(server, api_prefix, token, project_id, with_artifacts=False
         req = urllib.request.Request(artifacts_url)
         req.add_header("Authorization", f"Bearer {token}")
 
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.build_opener(_RejectAuthRedirect()).open(req, timeout=30) as res:
+            if not 200 <= res.status < 300:
+                raise ValueError("request rejected")
             artifacts = json.loads(res.read().decode())
 
         artifact_count = len(artifacts)
 
     except Exception:
-        # silently ignore if endpoint not available
-        artifact_count = None
+        raise SystemExit("Project request failed") from None
 
     # --------------------------------------------------------
     # 2. DECIDE RESTORE STRATEGY
@@ -118,7 +124,9 @@ def projects_restore(server, api_prefix, token, project_id, with_artifacts=False
     req.add_header("Content-Type", "application/json")
 
     try:
-        with urllib.request.urlopen(req) as res:
+        with urllib.request.build_opener(_RejectAuthRedirect()).open(req, timeout=30) as res:
+            if not 200 <= res.status < 300:
+                raise ValueError("request rejected")
             data = json.loads(res.read().decode())
 
         # --------------------------------------------------------
@@ -136,8 +144,8 @@ def projects_restore(server, api_prefix, token, project_id, with_artifacts=False
             if artifact_count:
                 print("(artifacts not restored)")
 
-    except Exception as e:
-        print("Error:", e)
+    except Exception:
+        raise SystemExit("Project request failed") from None
 
 
 def register_projects_commands(sub):
@@ -179,13 +187,16 @@ def register_projects_commands(sub):
 def handle_projects(args):
 
     cfg = load_config()
+    token = session_token_for(cfg, cfg.get("server"))
+    if args.subcommand in {"list", "deleted", "restore"} and not token:
+        raise SystemExit("No valid session for the configured server; run dennis login")
 
     if args.subcommand == "list":
 
         return projects_list(
             cfg["server"],
             cfg.get("api_prefix"),
-            cfg.get("auth", {}).get("token")
+            token
         )
 
     elif args.subcommand == "deleted":
@@ -193,7 +204,7 @@ def handle_projects(args):
         return projects_deleted(
             cfg["server"],
             cfg.get("api_prefix"),
-            cfg.get("auth", {}).get("token")
+            token
         )
 
     elif args.subcommand == "restore":
@@ -201,7 +212,7 @@ def handle_projects(args):
         return projects_restore(
             server=cfg["server"],
             api_prefix=cfg.get("api_prefix"),
-            token=cfg.get("auth", {}).get("token"),
+            token=token,
             project_id=args.project_id,
             with_artifacts=args.with_artifacts,
             no_artifacts=args.no_artifacts

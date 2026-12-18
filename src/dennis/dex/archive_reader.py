@@ -1,3 +1,4 @@
+import zlib
 """Bounded disk-backed tar.gz reading for DEX archives."""
 from contextlib import contextmanager
 import gzip
@@ -86,7 +87,7 @@ def open_staged_archive(path):
                     if shutil.disk_usage(workspace).free < MIN_FREE_BYTES + len(block):
                         raise ValueError('Insufficient free staging disk space')
                     dest.write(block)
-        except (OSError, EOFError) as exc:
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError('Invalid or truncated gzip archive') from exc
         _prescan(tar_path)
         members = []
@@ -142,11 +143,19 @@ def open_staged_archive(path):
             manifest_path, payload_path = paths['manifest.json'], paths['payload/plan.json']
         except KeyError as exc:
             raise ValueError('Missing required DEX member') from exc
-        if manifest_path.stat().st_size > MAX_JSON or payload_path.stat().st_size > MAX_JSON:
+        if manifest_path.stat().st_size > MAX_JSON:
             raise ValueError('DEX JSON metadata size limit exceeded')
-        manifest_bytes, payload = manifest_path.read_bytes(), payload_path.read_bytes()
-        capture = [(name, manifest_bytes if name == 'manifest.json' else payload if name == 'payload/plan.json' else file) for name, file in members]
+        manifest_bytes = manifest_path.read_bytes()
         manifest = json.loads(manifest_bytes)
+        from dennis.generic.opaque import OPAQUE_TYPE, MAX_ENVELOPE, validate_envelope
+        opaque = manifest.get('meta', {}).get('version') == 2 and manifest.get('payload', {}).get('type') == OPAQUE_TYPE
+        limit = MAX_ENVELOPE if opaque else MAX_JSON
+        if payload_path.stat().st_size > limit:
+            raise ValueError('DEX JSON metadata size limit exceeded')
+        payload = payload_path.read_bytes()
+        if opaque:
+            validate_envelope(payload)
+        capture = [(name, manifest_bytes if name == 'manifest.json' else payload if name == 'payload/plan.json' else file) for name, file in members]
         version = manifest.get('meta', {}).get('version')
         if version == 2:
             verify_captured_core(capture, allow_evidence=True)
