@@ -44,7 +44,7 @@ _REGION_STATE_MASK = (
 )
 
 # Example:
-# {[#0_F6N:"Hello world"#]}
+# {[#0_F6N7K9M2:"Hello world"#]}
 _STATE_PATTERN = "|".join(
     re.escape(str(state))
     for state in sorted(
@@ -55,7 +55,7 @@ _STATE_PATTERN = "|".join(
 )
 
 REGION_PATTERN = re.compile(
-    rf'\{{\[#(\d+|{_STATE_PATTERN})_([A-Z0-9]{{3}}):'
+    rf'\{{\[#(\d+|{_STATE_PATTERN})_([A-Z0-9]{{8}}):'
     rf'"(.*?)"'
     rf'#\]\}}',
     re.DOTALL,
@@ -122,14 +122,14 @@ def _normalize_region_state(state: int | str) -> int:
 
 def generate_region_id() -> str:
     """
-    Generate a three-character alphanumeric region identifier.
+    Generate an eight-character uppercase alphanumeric region identifier.
 
     The identifier is an identity discriminator, not a document
     location and must therefore never depend on line or column.
     """
     return "".join(
         secrets.choice(_REGION_ID_ALPHABET)
-        for _ in range(3)
+        for _ in range(8)
     )
 
 
@@ -232,6 +232,13 @@ def _validate_regions(
             close_offset
         ]
 
+        # Diagnose Region-shaped headers even when their identifier is invalid.
+        header = re.match(rf"^(?:\d+|{_STATE_PATTERN})_([^:\"]*)", content)
+        if header and not re.fullmatch(r"[A-Z0-9]{8}", header.group(1)):
+            line, column = _position_from_offset(text, open_offset)
+            errors.append(RegionError(str(path), line, column,
+                                      "invalid region identifier: expected eight uppercase alphanumeric characters"))
+
         if not content:
 
             line, column = _position_from_offset(
@@ -269,6 +276,7 @@ def detect_regions(
     )
 
     regions: list[Region] = []
+    seen_ids: set[str] = set()
 
     for match in REGION_PATTERN.finditer(text):
 
@@ -276,6 +284,11 @@ def detect_regions(
             match.group(1)
         )
         region_id = match.group(2)
+        if region_id in seen_ids:
+            line, column = _position_from_offset(text, match.start())
+            errors.append(RegionError(str(path), line, column,
+                                      f"duplicate region identifier: {region_id}"))
+        seen_ids.add(region_id)
 
         encoded_text = match.group(3)
 
@@ -283,8 +296,9 @@ def detect_regions(
             encoded_text
         )
 
-        if not original:
-            continue
+        # Empty content is still a Region and requires editorial revision.
+        if len(original) == 0:
+            state |= REVISION
 
         start = match.start()
         end = match.end()
@@ -332,20 +346,30 @@ def format_region(
     *,
     state: int | str = ORIGINAL,
     region_id: str | None = None,
+    existing_ids: set[str] | None = None,
 ) -> str:
 
     state = _normalize_region_state(state)
+    if len(text) == 0:
+        state |= REVISION
 
     if region_id is None:
-        region_id = generate_region_id()
+        for _ in range(128):
+            region_id = generate_region_id()
+            if existing_ids is None or region_id not in existing_ids:
+                break
+        else:
+            raise ValueError("unable to allocate a unique region identifier")
+    elif existing_ids is not None and region_id in existing_ids:
+        raise ValueError("duplicate region identifier")
 
     if not re.fullmatch(
-        r"[A-Z0-9]{3}",
+        r"[A-Z0-9]{8}",
         region_id,
     ):
         raise ValueError(
             "region_id must contain exactly "
-            "three alphanumeric characters"
+            "eight uppercase alphanumeric characters"
         )
 
     escaped = _escape_region_text(text)
@@ -387,15 +411,22 @@ def regionize_text(
 
         previous_end = end
 
+    # Only allocation has a document scope; inspection never allocates IDs.
+    _, errors = detect_regions(Path("<document>"), text)
+    if any(error.message.startswith("duplicate region identifier") for error in errors):
+        raise ValueError("duplicate region identifier in document")
+    used_ids = {match.group(2) for match in REGION_PATTERN.finditer(text)}
     result = text
 
     for start, end in reversed(ordered):
 
         region_text = text[start:end]
 
+        formatted = format_region(region_text, existing_ids=used_ids)
+        used_ids.add(REGION_PATTERN.fullmatch(formatted).group(2))
         result = (
             result[:start]
-            + format_region(region_text)
+            + formatted
             + result[end:]
         )
 

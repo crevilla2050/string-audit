@@ -310,11 +310,10 @@ def validate_dex_file(path: str, signature_files=None, *, trusted_head=None, aut
         stack.close()
 
 
-def _validate_path(path, signature_files, trusted_head, authorized_actors, is_xdex):
-    # Keep the verified staged inventory alive throughout validation.
+def _staged_bytes(paths, manifest):
+    """Expose bounded metadata reads while the verified staging context lives."""
     from collections.abc import Mapping
-    from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
-
+    from dennis.dex.archive_reader import MAX_JSON
     class StagedBytes(Mapping):
         def __init__(self, paths):
             self.paths = paths
@@ -333,13 +332,21 @@ def _validate_path(path, signature_files, trusted_head, authorized_actors, is_xd
                 raise ValueError(f"Validation metadata exceeds size limit: {name}")
             return member.read_bytes()
 
-    with open_staged_archive(path) as (manifest, _, paths):
+    return StagedBytes(paths)
+
+
+def _validate_path(path, signature_files, trusted_head, authorized_actors, is_xdex):
+    # Keep the verified staged inventory alive throughout validation.
+    from collections.abc import Mapping
+    from dennis.dex.archive_reader import MAX_JSON, _open_verification_archive
+
+    with _open_verification_archive(path) as (manifest, _, paths, semantic):
         from dennis.dex.signature_history import verify_history
         history = verify_history(manifest, paths, trusted_head=trusted_head, authorized_actors=authorized_actors) if manifest.get("meta", {}).get("version") == 2 else None
-        return _validate_staged(manifest, StagedBytes(paths), signature_files, history, is_xdex)
+        return _validate_staged(manifest, _staged_bytes(paths, manifest), signature_files, history, is_xdex, semantic, core_verified=True)
 
 
-def _validate_staged(manifest, files, signature_files=None, history=None, is_xdex=False):
+def _validate_staged(manifest, files, signature_files=None, history=None, is_xdex=False, semantic=None, *, core_verified=False):
     results = {}
 
     payload_bytes = files.get("payload/plan.json")
@@ -351,11 +358,6 @@ def _validate_staged(manifest, files, signature_files=None, history=None, is_xde
         results["payload_integrity"] = (actual_hash == declared_hash)
     else:
         results["payload_integrity"] = False
-
-    if results.get("payload_integrity"):
-        print("[OK] Payload integrity verified")
-    else:
-        print("[FAIL] Payload integrity mismatch")
 
     # --------------------------------------------------
     # 1. Schema
@@ -369,13 +371,11 @@ def _validate_staged(manifest, files, signature_files=None, history=None, is_xde
     # --------------------------------------------------
     # 2. Regions
     # --------------------------------------------------
-    results["regions"] = _validate_regions(manifest, files)
-
-    if results["regions"]:
-        print("[OK] Regions integrity verified")
-    else:
-        print("[FAIL] Regions integrity mismatch")
-
+    if semantic is None:
+        from dennis.dex.archive_reader import _region_semantic_status
+        semantic = _region_semantic_status(manifest, files, _validate_regions)
+    results["semantic_validation"] = semantic
+    results["regions"] = semantic in ("valid", "not_applicable")
     # --------------------------------------------------
     # 3. Signatures
     # --------------------------------------------------
@@ -454,11 +454,58 @@ def _validate_staged(manifest, files, signature_files=None, history=None, is_xde
     results["container"] = "xdex" if is_xdex else "dex"
     results["provenance_hash"] = canonical_hash(provenance)
     results["header_valid"] = True if is_xdex else None
-    results["core_integrity"] = results["payload_integrity"] and results["schema"] and results["regions"]
+    results["archive_structure"] = "valid"
+    results["core_identity_status"] = ("valid" if core_verified else "not_evaluated") if manifest.get("meta", {}).get("version") == 2 else "not_applicable"
+    results["schema_validation"] = "valid" if results["schema"] else "invalid"
+    results["core_integrity"] = results["core_identity_status"]
+    results["signature"] = {"unsigned": "absent", "valid": "valid", "invalid": "invalid"}[results["signature_status"]]
     # The existing validate command accepts unsigned artifacts, but an unsigned
     # artifact has not passed signature verification. Trust remains separate.
-    results["valid"] = bool(results["core_integrity"] and results["provenance"]
+    results["valid"] = bool(results["payload_integrity"] and results["schema"] and (manifest.get("meta", {}).get("version") != 2 or core_verified) and results["regions"] and results["provenance"]
                             and results["signature_status"] != "invalid"
                             and results["trust_evidence"]["valid"]
                             and (history is None or history.get("authorization") != "denied"))
+    results["complete_validation"] = results["valid"]
     return results
+
+
+def verify_dex_report(path, signature_files=None, *, trusted_head=None, authorized_actors=None):
+    """Report expected failures without weakening strict archive consumers."""
+    from dennis.dex.archive_reader import VerificationStageError
+    from dennis.dex.staging import InsufficientStagingSpace, StagingUnavailable
+    import errno
+    fields = ('archive_structure', 'schema_validation', 'core_integrity', 'signature', 'semantic_validation')
+    result = {key: 'not_evaluated' for key in fields}
+    result.update(complete_validation=False, valid=False, errors=[])
+    try:
+        file = Path(path)
+        try:
+            file.stat()
+        except FileNotFoundError:
+            result['errors'].append({'stage': 'input', 'code': 'INPUT_NOT_FOUND', 'message': 'Artifact not found'})
+            return result
+        return validate_dex_file(path, signature_files, trusted_head=trusted_head, authorized_actors=authorized_actors)
+    except VerificationStageError as exc:
+        stage = exc.stage
+        if stage not in ('archive_structure', 'environment'):
+            result['archive_structure'] = 'valid'
+        if stage in ('core_integrity', 'evidence'):
+            result['schema_validation'] = 'valid'
+        if stage == 'evidence':
+            result['core_integrity'] = 'valid'
+        elif stage != 'environment':
+            result[stage] = 'invalid'
+        result['errors'].append({'stage': stage, 'code': exc.code, 'message': str(exc)})
+        return result
+    except InsufficientStagingSpace:
+        result['errors'].append({'stage': 'environment', 'code': 'INSUFFICIENT_STAGING_SPACE', 'message': 'Insufficient free staging disk space'})
+        return result
+    except StagingUnavailable:
+        result['errors'].append({'stage': 'environment', 'code': 'STAGING_UNAVAILABLE', 'message': 'Secure staging is unavailable'})
+        return result
+    except OSError as exc:
+        if exc.errno == errno.ENOSPC:
+            result['errors'].append({'stage': 'environment', 'code': 'INSUFFICIENT_STAGING_SPACE', 'message': 'Insufficient free staging disk space'})
+        else:
+            result['errors'].append({'stage': 'environment', 'code': 'FILESYSTEM_UNAVAILABLE', 'message': 'Artifact or staging storage unavailable'})
+        return result

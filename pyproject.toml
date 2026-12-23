@@ -1,6 +1,6 @@
 [project]
 name = "dennis"
-version = "0.9.4.2"
+version = "0.9.4.3"
 description = "Dennis the Forge diff engine reworked update"
 readme = "README.md"
 requires-python = ">=3.11"

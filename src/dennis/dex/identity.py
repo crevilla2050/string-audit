@@ -12,10 +12,16 @@ import hmac
 from pathlib import Path, PurePosixPath
 
 from dennis.core.hash import canonical_hash
+from dennis.dex.packaging import (
+    PACKAGING_PATH,
+    validate_packaging,
+    is_binary_payload,
+)
 
 
 IDENTITY_DOMAIN = 'dennis.dex.identity.v2'
 EVIDENCE_V2_PATH = 'evidence/ilpresim-trust-evidence-2.0.json'
+CERTIFICATION_PATH = 'evidence/institutional-certification-v1.json'
 LEGACY_EVIDENCE_PATH = 'evidence/ilpresim-trust-evidence-1.0.json'
 _SHA256 = re.compile(r'^[0-9a-f]{64}$')
 
@@ -48,12 +54,12 @@ def canonical_member_inventory(members):
             continue
         if name == LEGACY_EVIDENCE_PATH:
             raise ValueError('Legacy trust evidence binds only the payload; v2 requires core-bound evidence')
-        if name == EVIDENCE_V2_PATH:
+        if name in {EVIDENCE_V2_PATH, CERTIFICATION_PATH}:
             continue
         if name.startswith('signatures/') and len(path.parts) == 2 and name.endswith('.pub'):
             continue
         if not (name.startswith('payload/files/') or name.startswith('payload/helpers/') or
-                name in {'meta/spec.json', 'meta/dexscope.json'}):
+                name in {'meta/spec.json', 'meta/dexscope.json', PACKAGING_PATH}):
             raise ValueError('Unauthorized archive member')
         if name in {'payload/files/', 'payload/helpers/'}:
             raise ValueError('Invalid archive member path')
@@ -118,7 +124,7 @@ def verify_captured_core(members, *, allow_evidence=False):
     captured = list(members)
     inventory = canonical_member_inventory(captured)
     files = dict(captured)
-    if EVIDENCE_V2_PATH in files and not allow_evidence:
+    if (EVIDENCE_V2_PATH in files or CERTIFICATION_PATH in files) and not allow_evidence:
         raise ValueError('Core-bound evidence verification is not yet supported')
 
     def unique_object(pairs):
@@ -130,6 +136,48 @@ def verify_captured_core(members, *, allow_evidence=False):
         return result
 
     try:
+        if PACKAGING_PATH in files:
+            data = files[PACKAGING_PATH]
+
+            if isinstance(data, Path):
+                with data.open("rb") as stream:
+                    data = stream.read(16 * 1024**2 + 1)
+
+            if len(data) > 16 * 1024**2:
+                raise ValueError("Packaging metadata too large")
+
+            packaging = validate_packaging(
+                json.loads(
+                    data.decode("utf-8"),
+                    object_pairs_hook=unique_object,
+                )
+            )
+
+            embedded = {
+                unicodedata.normalize(
+                    "NFC", name[len("payload/files/"):]
+                ): content
+                for name, content in files.items()
+                if name.startswith("payload/files/")
+            }
+
+            external = {
+                unicodedata.normalize("NFC", entry["path"])
+                for entry in packaging["external_files"]
+            }
+
+            if external.intersection(embedded):
+                raise ValueError(
+                    "External and embedded file inventories overlap"
+                )
+
+            if packaging["profile"] == "dex":
+                for name, content in embedded.items():
+                    if is_binary_payload(content, name):
+                        raise ValueError(
+                            f"Binary content embedded in DEX: {name}"
+                        )
+
         manifest = json.loads(files['manifest.json'].decode('utf-8'), object_pairs_hook=unique_object)
         payload = json.loads(files['payload/plan.json'].decode('utf-8'), object_pairs_hook=unique_object)
         if manifest['meta']['format'] != 'dex' or manifest['meta']['version'] != 2:

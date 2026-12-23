@@ -152,7 +152,9 @@ def git_tracked_files(root: Path) -> Iterable[Path]:
     for entry in result.stdout.split(b"\x00"):
         if not entry:
             continue
-        yield root / entry.decode("utf-8", errors="ignore")
+        path = root / entry.decode("utf-8", errors="ignore")
+        if path.relative_to(root).as_posix() not in (".dennis/workspace.json", ".dennis/workspace.lock") and not path.relative_to(root).as_posix().startswith(".dennis/.workspace-"):
+            yield path
 
 
 def git_tracked_python_files(root: Path) -> Iterable[Path]:
@@ -180,7 +182,9 @@ def git_unignored_files(root: Path) -> Iterable[Path]:
 
     for entry in result.stdout.split(b"\x00"):
         if entry:
-            yield root / entry.decode("utf-8", errors="ignore")
+            path = root / entry.decode("utf-8", errors="ignore")
+            if path.relative_to(root).as_posix() not in (".dennis/workspace.json", ".dennis/workspace.lock") and not path.relative_to(root).as_posix().startswith(".dennis/.workspace-"):
+                yield path
 
 
 def get_filesystem_scope(root: Path) -> list[str]:
@@ -219,6 +223,8 @@ def get_filesystem_scope(root: Path) -> list[str]:
 
         relative = path.relative_to(root)
         normalized = relative.as_posix()
+        if normalized in (".dennis/workspace.json", ".dennis/workspace.lock") or normalized.startswith(".dennis/.workspace-"):
+            continue
 
         if spec and spec.match_file(normalized):
             continue
@@ -331,7 +337,8 @@ def iter_files(root: Path, git_mode: str = "tracked"):
                 if changed:
                     print(f"[Dennis] Git changed files detected ({len(changed)})")
                     for f in changed:
-                        yield f
+                        if f.relative_to(root).as_posix() not in (".dennis/workspace.json", ".dennis/workspace.lock") and not f.relative_to(root).as_posix().startswith(".dennis/.workspace-"):
+                            yield f
                     return
 
                 print("[Dennis] No git changes detected. Scanning git repository files excluding .gitignore.")
@@ -351,7 +358,9 @@ def iter_files(root: Path, git_mode: str = "tracked"):
 
             for entry in result.stdout.split(b"\x00"):
                 if entry:
-                    yield root / entry.decode("utf-8", errors="ignore")
+                    path = root / entry.decode("utf-8", errors="ignore")
+                    if path.relative_to(root).as_posix() not in (".dennis/workspace.json", ".dennis/workspace.lock") and not path.relative_to(root).as_posix().startswith(".dennis/.workspace-"):
+                        yield path
 
             return
 
@@ -362,7 +371,7 @@ def iter_files(root: Path, git_mode: str = "tracked"):
     # Fallback: filesystem scan
     # ----------------------------------------
     for path in root.rglob("*"):
-        if path.is_file():
+        if path.is_file() and path.relative_to(root).as_posix() not in (".dennis/workspace.json", ".dennis/workspace.lock") and not path.relative_to(root).as_posix().startswith(".dennis/.workspace-"):
             yield path
 
 

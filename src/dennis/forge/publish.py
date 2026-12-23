@@ -19,8 +19,21 @@ def publish_artifact(path: str):
     if not token:
         raise Exception("Not authenticated")
 
-    with open(path, "rb") as f:
-        data = f.read()
+    # Validate exactly the private bytes sent to the transport.
+    import shutil
+    from dennis.dex.staging import operation_staging
+    from dennis.dex.validate import validate_dex_file
+    with operation_staging() as workspace:
+        snapshot = workspace / "publication.dex"
+        with open(path, "rb") as source, snapshot.open("xb") as captured:
+            shutil.copyfileobj(source, captured, 1024 * 1024)
+        try:
+            report = validate_dex_file(snapshot)
+        except (ValueError, OSError):
+            raise ValueError("Artifact verification failed") from None
+        if not report.get("complete_validation") or report.get("signature_status") != "valid":
+            raise ValueError("Artifact requires a valid signature and complete verification")
+        data = snapshot.read_bytes()
 
     req = urllib.request.Request(
         f"{server}/artifacts/upload",

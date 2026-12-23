@@ -655,6 +655,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Baseline DEX artifact for diff-based plan generation"
     )
     plan_cmd.add_argument("--parent", help="Verified DEX v2 parent artifact to bind into the plan")
+    plan_cmd.add_argument("--ancestor", action="append", default=[], help="Signed ancestor artifact needed to verify the parent chain (repeatable)")
+    plan_cmd.add_argument("--acknowledge-parent-change", action="store_true", help="Acknowledge selecting a different verified parent from workspace ancestry")
 
     plan_cmd.add_argument(
         "--out",
@@ -1005,6 +1007,32 @@ def build_parser() -> argparse.ArgumentParser:
     dex_sign.add_argument("--key-id", help="Key identifier to store in signatures/<key_id>.pub (default: derived from public key)")
     dex_sign.add_argument("--initialize-history", action="store_true", help="Initialize authenticated event history on a DEX without existing envelopes")
 
+    dex_cert_attach = dex_sub.add_parser("attach-certification", help="Attach a portable authority certification")
+    dex_cert_attach.add_argument("artifact")
+    dex_cert_attach.add_argument("evidence")
+    dex_cert_adopt = dex_sub.add_parser("adopt-official", help="Explicitly adopt a verified certified generation as official")
+    dex_cert_adopt.add_argument("artifact")
+    dex_cert_adopt.add_argument("--workspace", required=True)
+    dex_cert_adopt.add_argument("--authority-config", required=True)
+    dex_cert_adopt.add_argument("--organization", required=True)
+    dex_cert_adopt.add_argument("--policy", required=True)
+    dex_cert_adopt.add_argument("--ancestor", action="append", default=[])
+    dex_cert_adopt.add_argument("--confirm", action="store_true", help="Explicitly confirm local official-head adoption")
+
+    dex_cert_verify = dex_sub.add_parser("verify-certification", help="Verify certification against independent authority configuration")
+    dex_cert_verify.add_argument("artifact")
+    dex_cert_verify.add_argument("--authority-config", required=True)
+    dex_cert_verify.add_argument("--organization", required=True)
+    dex_cert_verify.add_argument("--operation", required=True)
+    dex_cert_verify.add_argument("--policy", required=True)
+    dex_cert_verify.add_argument("--ancestor", action="append", default=[])
+    dex_cert_verify.add_argument("--anchor")
+
+    dex_lineage = dex_sub.add_parser("verify-lineage", help="Verify explicitly supplied signed DEX ancestry")
+    dex_lineage.add_argument("artifact")
+    dex_lineage.add_argument("--ancestor", action="append", default=[])
+    dex_lineage.add_argument("--anchor", help="Required ancestor core identity")
+
     dex_verify = dex_sub.add_parser("verify", help="Verify signatures on a DEX artifact")
     dex_verify.add_argument("artifact", help="Path to artifact.dex")
     dex_verify.add_argument("--verbose", action="store_true", help="Show extra verification info (counts only)")
@@ -1148,9 +1176,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # PACK
-    pack_cmd = sub.add_parser("pack", help="Create deterministic DEX artifact")
+    pack_cmd = sub.add_parser("pack", help="Create deterministic DEX or BDEX artifact")
     pack_cmd.add_argument("payload", help="Path to plan.json payload")
-    pack_cmd.add_argument("out", help="Output artifact.dex")
+    pack_cmd.add_argument("out", help="Output artifact.dex or artifact.bdex")
+    pack_cmd.add_argument("--workspace", help="Explicit project root (required when the plan is stored elsewhere)")
+    pack_cmd.add_argument("--ancestor", action="append", default=[], help="Signed ancestor artifact needed to verify the parent chain (repeatable)")
     pack_cmd.add_argument("--keep-generated-files", action="store_true",
                           help="Keep this operation's private generated files")
     pack_cmd.add_argument(
@@ -1455,59 +1485,33 @@ def main() -> None:
     # --------------------------------------------------------
     if args.command == "validate":
 
-        from dennis.dex.validate import validate_dex_file
-
-        import sys
-        import tarfile
-        import zlib
-        try:
-            results = validate_dex_file(args.path, signature_files=args.signature_file)
-        except (ValueError, OSError, EOFError, KeyError, TypeError, tarfile.TarError, zlib.error):
-            print("[FAIL] Artifact validation failed", file=sys.stderr)
-            raise SystemExit(1) from None
-
+        from dennis.dex.validate import verify_dex_report
+        results = verify_dex_report(args.path, signature_files=args.signature_file)
         print("\n[ Dennis Validate ]\n")
-
-        # Schema
-        if results["schema"]:
-            print("[OK] Schema valid")
-        else:
-            print("[FAIL] Schema invalid")
-
-        # Signatures
-        sig_ok = sum(1 for _, ok in results["signatures"] if ok)
-        sig_total = len(results["signatures"])
-
-        if results["signature_status"] == "unsigned":
+        for field in ("archive_structure", "schema_validation", "core_integrity", "signature", "semantic_validation"):
+            print(f"{field}: {results[field]}")
+        if results.get("core_integrity") == "valid":
+            print("[OK] DEX v2 core identity verified")
+        if results.get("semantic_validation") == "invalid":
+            print("[FAIL] Regions integrity mismatch")
+        elif results.get("semantic_validation") == "unsupported":
+            print("[FAIL] Regions semantics unsupported")
+        signatures = results.get("signatures", [])
+        valid_count = sum(1 for _, ok in signatures if ok)
+        if results.get("signature") == "absent":
             print("[WARN] No signatures; signature verification was not performed")
-        elif results["signature_status"] == "valid":
-            print(f"[OK] Signatures valid ({sig_ok}/{sig_total})")
-        else:
-            print(f"[FAIL] Signatures invalid ({sig_ok}/{sig_total} valid)")
-        print("Signer trust:", results["signer_trust"])
-        print("Evidence validity:", results["trust_evidence"]["valid"])
-        if "signature_history" in results:
-            print("History completeness:", results["signature_history"].get("historical_completeness", "unknown"))
-
-        # Provenance
-        if results["provenance"]:
-            print(f"[OK] Provenance chain valid ({results['provenance_steps']} steps)")
-        else:
-            print("[FAIL] Provenance chain invalid")
-
-        # Identity
-        print("\nPayload Hash:", results.get("payload_hash"))
-        print("Trust State:", results.get("provenance_hash"))
-        print("Container:", results.get("container", "unknown"))
-
-        if results.get("container") == "xdex":
-            print("Header:", "valid" if results.get("header_valid") else "invalid")
-        print()
-
-        if not results["valid"]:
+        elif results.get("signature") == "valid":
+            print(f"[OK] Signatures valid ({valid_count}/{len(signatures)})")
+        elif results.get("signature") == "invalid":
+            print(f"[FAIL] Signatures invalid ({valid_count}/{len(signatures)} valid)")
+        print("Signer trust:", results.get("signer_trust", "not_evaluated"))
+        for error in results.get("errors", []):
+            print(f"[FAIL] {error['stage']}: {error['message']}")
+        print("Complete validation:", results["complete_validation"])
+        if not results["complete_validation"]:
             raise SystemExit(1)
         return
-    
+
     elif args.command == "validate-plan":
         from dennis.core.plan_validator import validate_plan_from_artifact
         import json
@@ -1702,19 +1706,35 @@ def main() -> None:
         if not source_dir.exists():
             raise SystemExit(f"Source directory does not exist: {source_dir}")
 
+        from dennis.core.workspace_observation import select_parent, observe
+        try:
+            selected_parent, selected_identity, workspace_token = select_parent(
+                source_dir, args.parent, args.acknowledge_parent_change, args.ancestor)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"[Dennis] Workspace ancestor rejected: {exc}") from None
         parent_binding = {"version": "dennis.plan.parent.v1", "kind": "root", "parent_identity": None}
-        if args.parent:
-            from dennis.dex.importer import import_dex
-            parent_manifest, _ = import_dex(args.parent)
-            if parent_manifest.get("meta", {}).get("version") != 2:
-                raise SystemExit("[Dennis] Parent binding requires a verified DEX v2")
+        if selected_parent:
             parent_binding = {"version": "dennis.plan.parent.v1", "kind": "derived",
-                              "parent_identity": parent_manifest["identity"]["value"]}
+                              "parent_identity": selected_identity}
         else:
-            print("[Dennis] WARNING: ROOT BASELINE — this plan has no parent binding")
+            print("[Dennis] WARNING: ROOT BASELINE — this plan has no signed parent binding")
+        from dennis.core.workspace_observation import working_baseline
+        baseline_path = working_baseline(source_dir) or selected_parent
+        observation = observe(source_dir, baseline_path) if baseline_path else None
+        if observation is not None:
+            from dennis.core.workspace_observation import _workspace
+            workspace_snapshot, observed_token = _workspace(source_dir)
+            baseline_identity = observation["ancestor_identity"]
+            recorded_head = workspace_snapshot["working_head"]
+            expected_baseline = recorded_head["core_identity"] if recorded_head else selected_identity
+            if observed_token != workspace_token or baseline_identity != expected_baseline:
+                raise SystemExit("[Dennis] Workspace baseline changed during observation")
+            observation["baseline_identity"] = baseline_identity
+            observation["ancestor_identity"] = selected_identity
         if args.baseline:
-            if not args.parent:
-                raise SystemExit("[Dennis] --baseline requires --parent with the same DEX v2")
+            if not selected_parent:
+                raise SystemExit("[Dennis] --baseline requires a verified parent with the same DEX v2")
+            from dennis.dex.importer import import_dex
             baseline_manifest, _ = import_dex(args.baseline)
             if baseline_manifest.get("identity", {}).get("value") != parent_binding["parent_identity"]:
                 raise SystemExit("[Dennis] Baseline and bound parent identities differ")
@@ -1906,6 +1926,16 @@ def main() -> None:
 
         plan = result
         plan.setdefault("meta", {})["parent_binding"] = parent_binding
+        import os
+        try:
+            parent_reference = str(selected_parent.relative_to(source_dir)) if selected_parent else None
+        except ValueError:
+            parent_reference = str(selected_parent)
+        plan["meta"]["workspace"] = {"version": 1, "expected_metadata_sha256": workspace_token,
+                                      "selected_parent_path": parent_reference,
+                                      "root_locator": os.path.relpath(source_dir, output.resolve().parent)}
+        if observation is not None:
+            plan["meta"]["observation"] = observation
 
         if args.scan:
             print(
@@ -2161,31 +2191,73 @@ def main() -> None:
 
             return
 
+        elif args.dex_command == "attach-certification":
+            from dennis.dex.certification import attach_certification
+            from dennis.dex.evidence_v2 import MAX_EVIDENCE
+            path=Path(args.evidence)
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_EVIDENCE:
+                raise SystemExit("Invalid certification evidence file")
+            try:
+                result=attach_certification(args.artifact, path.read_bytes())
+            except (ValueError,OSError) as exc:
+                raise SystemExit(f"Certification attachment rejected: {exc}") from None
+            print(json.dumps(result,sort_keys=True));return
+
+        elif args.dex_command == "adopt-official":
+            from dennis.core.workspace_observation import _workspace, adopt_official
+            from dennis.dex.certification import load_trusted_authorities
+            if not args.confirm:
+                raise SystemExit("Explicit --confirm is required for official adoption")
+            try:
+                root=Path(args.workspace).resolve(strict=True)
+                if not root.is_dir(): raise ValueError('Workspace root is not a directory')
+                authorities=load_trusted_authorities(args.authority_config)
+                _, token=_workspace(root)
+                identity=adopt_official(root,args.artifact,token, trusted_authorities=authorities,
+                    organization_id=args.organization, policy_id=args.policy, ancestors=args.ancestor, confirmed=True)
+            except (ValueError,OSError) as exc:
+                raise SystemExit(f"Official adoption rejected: {exc}") from None
+            print(json.dumps({'status':'adopted','official_core_identity':identity},sort_keys=True));return
+
+        elif args.dex_command == "verify-certification":
+            from dennis.dex.certification import load_trusted_authorities, verify_certification
+            try:
+                authorities=load_trusted_authorities(args.authority_config)
+                result=verify_certification(args.artifact, trusted_authorities=authorities,
+                    organization_id=args.organization, operation=args.operation, policy_id=args.policy,
+                    ancestors=args.ancestor, required_identity=args.anchor)
+            except (ValueError,OSError) as exc:
+                raise SystemExit(f"Certification verification unavailable: {exc}") from None
+            print(json.dumps(result,sort_keys=True))
+            raise SystemExit(0 if result['certification']=='valid' and result['ancestry']=='valid' else 1)
+
+        elif args.dex_command == "verify-lineage":
+            from dennis.dex.signed_lineage import verify_signed_ancestry
+            try:
+                result = verify_signed_ancestry(args.artifact, args.ancestor, required_identity=args.anchor)
+            except (ValueError, OSError) as exc:
+                raise SystemExit(f"[Dennis] Signed ancestry rejected: {exc}") from None
+            print(json.dumps(result, sort_keys=True))
+            return
+
         elif args.dex_command == "verify":
             from dennis.core.verification import analyze_signatures
             import json
 
             artifact = args.artifact
-            from dennis.dex.archive_reader import MAX_JSON, open_staged_archive
-            from dennis.dex.sign import verify_manifest_signatures
-            with open_staged_archive(artifact) as (manifest, _, paths):
-                keys = {}
-                for entry in manifest.get("signatures", []):
-                    name = f"signatures/{entry.get('key_id')}.pub"
-                    key = paths.get(name)
-                    if key is not None:
-                        if key.stat().st_size > MAX_JSON:
-                            raise ValueError("Embedded signature key exceeds size limit")
-                        keys[name] = key.read_bytes()
-                details = verify_manifest_signatures(manifest, keys)
-                result = analyze_signatures(artifact, verified_results=[(d.get("key_id"), d.get("valid", False)) for d in details])
-                if manifest.get("meta", {}).get("version") == 2:
-                    from dennis.dex.signature_history import verify_history
-                    result["signature_history"] = verify_history(manifest, paths)
+            from dennis.dex.validate import verify_dex_report
+            result = verify_dex_report(artifact)
+            if result.get("signature_details") is not None:
+                details = result["signature_details"]
+                trust = analyze_signatures(artifact, verified_results=[(d.get("key_id"), d.get("valid", False)) for d in details])
+                result.update({key: value for key, value in trust.items() if key not in result})
+                result["complete_validation"] = bool(result["complete_validation"] and trust["accepted"])
+            else:
+                result["accepted"] = False
 
             print(json.dumps(result, indent=2))
 
-            raise SystemExit(0 if result["accepted"] else 1)
+            raise SystemExit(0 if result["complete_validation"] else 1)
 
         elif args.dex_command == "issue-evidence-v2":
             from dennis.dex.evidence_v2 import MAX_EVIDENCE, issue_evidence_file
@@ -2427,6 +2499,21 @@ def main() -> None:
             # ----------------------------------------
             # 1. VALIDATE PLAN
             # ----------------------------------------
+            from dennis.dex.validate import validate_dex_file
+
+            try:
+                report = validate_dex_file(snapshot_path)
+            except (ValueError, OSError):
+                raise SystemExit("Artifact verification failed") from None
+
+            if (
+                not report.get("complete_validation")
+                or report.get("signature_status") != "valid"
+            ):
+                raise SystemExit(
+                    "Artifact requires a valid signature and complete verification"
+                )
+
             print("[Dennis] Validating plan...")
 
             vp = subprocess.run(
@@ -3515,36 +3602,81 @@ def main() -> None:
 
         from dennis.dex.importer import import_dex
 
-        # --------------------------------------------------------
-        # 1. EXPLICIT PARENT (always wins)
-        # --------------------------------------------------------
-        if args.parent:
-            parent_path = Path(args.parent)
-
-            if not parent_path.exists():
-                raise SystemExit(f"[Dennis] Parent artifact not found: {args.parent}")
-
-            print("[Dennis] Using explicit parent:", parent_path)
-
-            parent_manifest, _ = import_dex(parent_path)
-
-        # --------------------------------------------------------
-        # 2. IMPLICIT PARENT (context fallback)
-        # --------------------------------------------------------
-        elif not args.detached and ((payload.get("meta") or {}).get("parent_binding") or {}).get("kind") != "root":
-            ctx = load_context()
-
-            if ctx and ctx.get("last_artifact_path"):
-                parent_path = Path(ctx["last_artifact_path"])
-
-                if parent_path.exists():
-                    print("[Dennis] Using implicit parent from context:", parent_path)
-                    parent_manifest, _ = import_dex(parent_path)
-                else:
-                    print("[Dennis] Context parent not found, ignoring context")
-                    parent_path = None
+        workspace_info = payload.get("meta", {}).get("workspace")
+        if workspace_info is not None:
+            from dennis.core.workspace_observation import select_parent
+            required = {"version", "expected_metadata_sha256", "selected_parent_path"}
+            if (not isinstance(workspace_info, dict)
+                or set(workspace_info) not in (required, required | {"root_locator"})
+                or workspace_info.get("version") != 1):
+                raise SystemExit("[Dennis] Invalid workspace plan metadata")
+            locator = workspace_info.get("root_locator")
+            if locator is not None and (not isinstance(locator, str) or not locator
+                                        or Path(locator).is_absolute() or "\x00" in locator or "\\" in locator):
+                raise SystemExit("[Dennis] Invalid workspace root locator")
+            if args.workspace:
+                try:
+                    workspace_root = Path(args.workspace).resolve(strict=True)
+                except OSError as exc:
+                    raise SystemExit(f"[Dennis] Workspace root unavailable: {exc}") from None
             else:
-                print("[Dennis] No parent specified, creating root artifact")
+                if locator != ".":
+                    raise SystemExit("[Dennis] Workspace root is ambiguous; provide --workspace")
+                workspace_root = payload_path.resolve().parent
+            if not workspace_root.is_dir():
+                raise SystemExit("[Dennis] Workspace root is not a directory")
+            if locator is not None and (payload_path.resolve().parent / locator).resolve() != workspace_root:
+                raise SystemExit("[Dennis] Workspace root does not match the plan location")
+            if not (workspace_root / ".dexscope").is_file() and not (workspace_root / ".dennis").is_dir():
+                raise SystemExit("[Dennis] Workspace root cannot be established")
+            selected_reference = args.parent or workspace_info.get("selected_parent_path")
+            if selected_reference is not None and not isinstance(selected_reference, str):
+                raise SystemExit("[Dennis] Invalid selected parent reference")
+            if selected_reference and not Path(selected_reference).is_absolute():
+                selected_reference = workspace_root / selected_reference
+            try:
+                parent_path, selected_id, token = select_parent(
+                    workspace_root, selected_reference, True, args.ancestor)
+                if token != workspace_info.get("expected_metadata_sha256"):
+                    raise ValueError("Workspace ancestor changed since planning")
+                if selected_id != payload.get("meta", {}).get("parent_binding", {}).get("parent_identity"):
+                    raise ValueError("Parent identity does not match plan binding")
+                if parent_path:
+                    parent_manifest, _ = import_dex(parent_path)
+            except (ValueError, OSError) as exc:
+                raise SystemExit(f"[Dennis] Workspace parent rejected: {exc}") from None
+        else:
+            workspace_root = Path(args.workspace).resolve(strict=True) if args.workspace else payload_path.parent
+            # --------------------------------------------------------
+            # 1. EXPLICIT PARENT (always wins)
+            # --------------------------------------------------------
+            if args.parent:
+                parent_path = Path(args.parent)
+
+                if not parent_path.exists():
+                    raise SystemExit(f"[Dennis] Parent artifact not found: {args.parent}")
+
+                print("[Dennis] Using explicit parent:", parent_path)
+
+                parent_manifest, _ = import_dex(parent_path)
+
+            # --------------------------------------------------------
+            # 2. IMPLICIT PARENT (context fallback)
+            # --------------------------------------------------------
+            elif not args.detached and ((payload.get("meta") or {}).get("parent_binding") or {}).get("kind") != "root":
+                ctx = load_context()
+
+                if ctx and ctx.get("last_artifact_path"):
+                    parent_path = Path(ctx["last_artifact_path"])
+
+                    if parent_path.exists():
+                        print("[Dennis] Using implicit parent from context:", parent_path)
+                        parent_manifest, _ = import_dex(parent_path)
+                    else:
+                        print("[Dennis] Context parent not found, ignoring context")
+                        parent_path = None
+                else:
+                    print("[Dennis] No parent specified, creating root artifact")
 
         if args.parent and args.detached:
             raise SystemExit("[Dennis] Cannot use --parent and --detached together")
@@ -3556,11 +3688,20 @@ def main() -> None:
                 payload_type=args.type,
                 parent_manifest=parent_manifest,
                 parent_path=parent_path,
+                workspace_root=workspace_root,
                 force_detached=args.detached,
                 keep_generated_files=args.keep_generated_files
             )
         except ValueError as exc:
             raise SystemExit(f"[Dennis] Packaging rejected: {exc}") from None
+
+        if workspace_info is not None:
+            from dennis.core.workspace_observation import advance
+            try:
+                advance(workspace_root, output_path, workspace_info.get("expected_metadata_sha256"),
+                        expected_parent_identity=payload.get("meta", {}).get("parent_binding", {}).get("parent_identity"))
+            except (ValueError, OSError) as exc:
+                raise SystemExit(f"[Dennis] Artifact created at {output_path}, but workspace advancement failed: {exc}") from None
 
         # --------------------------------------------------------
         # UPDATE CONTEXT
@@ -3611,7 +3752,7 @@ def main() -> None:
         from dennis.dex.archive_reader import open_staged_archive
         from dennis.core.rehydrate import recover_verified_members
         with open_staged_archive(artifact) as (_, _, members):
-            allowed = {"manifest.json", "payload/plan.json", "meta/spec.json", "meta/dexscope.json",
+            allowed = {"manifest.json", "payload/plan.json", "meta/spec.json", "meta/dexscope.json", "meta/packaging.json",
                        "evidence/ilpresim-trust-evidence-1.0.json", "evidence/ilpresim-trust-evidence-2.0.json"}
             for name in members:
                 permitted = (name in allowed or name.startswith("payload/files/") or
@@ -3669,7 +3810,7 @@ def main() -> None:
 
         plan_path = _Path(args.plan)
 
-        if plan_path.suffix.lower() == ".dex":
+        if plan_path.suffix.lower() in (".dex", ".bdex"):
             raise SystemExit(
                 "[Dennis] Direct application of DEX artifacts is not supported.\n"
                 "First rehydrate the artifact:\n"

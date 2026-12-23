@@ -16,6 +16,14 @@ from dennis.utils import get_dennis_home
 MIN_FREE_BYTES = 64 * 1024 * 1024
 
 
+class StagingUnavailable(RuntimeError):
+    """The required private staging environment cannot be established."""
+
+
+class InsufficientStagingSpace(StagingUnavailable):
+    """Local staging capacity is insufficient to begin verification."""
+
+
 def _filesystem_type(path):
     """Identify the Linux mount containing path without following mount aliases."""
     resolved = path.resolve()
@@ -23,7 +31,7 @@ def _filesystem_type(path):
     try:
         lines = Path('/proc/self/mountinfo').read_text().splitlines()
     except OSError as exc:
-        raise RuntimeError('Cannot verify staging filesystem type') from exc
+        raise StagingUnavailable('Cannot verify staging filesystem type') from exc
     for line in lines:
         fields = line.split()
         try:
@@ -35,7 +43,7 @@ def _filesystem_type(path):
         except (ValueError, IndexError):
             continue
     if best is None:
-        raise RuntimeError('Cannot identify staging filesystem')
+        raise StagingUnavailable('Cannot identify staging filesystem')
     return best[1]
 
 
@@ -47,12 +55,12 @@ def operation_staging(*, keep=False):
     staging.mkdir(mode=0o700, exist_ok=True)
     info = staging.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
-        raise RuntimeError('Dennis staging directory must be owned by the current user and private (0700)')
+        raise StagingUnavailable('Dennis staging directory must be owned by the current user and private (0700)')
     fs_type = _filesystem_type(staging)
     if fs_type in {'tmpfs', 'ramfs', 'hugetlbfs', 'overlay'}:
-        raise RuntimeError(f'Dennis staging storage is not verified disk-backed: {fs_type}')
+        raise StagingUnavailable(f'Dennis staging storage is not verified disk-backed: {fs_type}')
     if shutil.disk_usage(staging).free < MIN_FREE_BYTES:
-        raise RuntimeError('Dennis staging requires at least 64 MiB of free disk space')
+        raise InsufficientStagingSpace('Dennis staging requires at least 64 MiB of free disk space')
     workspace = Path(tempfile.mkdtemp(prefix='job-', dir=staging))
     try:
         yield workspace

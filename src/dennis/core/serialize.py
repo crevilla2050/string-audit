@@ -32,6 +32,8 @@ META_FIELD_ORDER = [
     "version",
     "generated_at",
     "parent_binding",
+    "workspace",
+    "observation",
 ]
 
 

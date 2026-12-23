@@ -26,6 +26,15 @@ from dennis.dex.manifest import (
     build_detached_lineage,
 )
 from dennis.core.hash import canonical_hash
+from dennis.dex.packaging import (
+    PACKAGING_PATH,
+    profile_for_output,
+    validate_relative_path,
+    external_file_entry,
+    is_binary_payload,
+    build_packaging,
+    encode_packaging,
+)
 from dennis.core.regions import detect_regions, REGION_VERSION
 
 DEFAULT_IGNORES = [
@@ -48,6 +57,7 @@ DEFAULT_IGNORES = [
     "payload/",
     "helpers/",
     "*.dex",
+    "*.bdex",
     "dennis-plan*",
     "dictionary*",
 ]
@@ -154,7 +164,7 @@ def collect_scoped_files(root_dir, scope=None):
     files = []
 
     for path_str in scope["active"]:
-        if any(part == ".staging-dir" or part.startswith(".directory_") for part in Path(path_str).parts):
+        if (path_str in (".dennis/workspace.json", ".dennis/workspace.lock") or path_str.startswith(".dennis/.workspace-")) or any(part == ".staging-dir" or part.startswith(".directory_") for part in Path(path_str).parts):
             continue
         path = root_dir / path_str
         if not path.exists():
@@ -236,10 +246,12 @@ def collect_project_files(root_dir):
             continue
 
         # Existing DEX artifacts are not project input.
-        if file_path.name.endswith(".dex"):
+        if file_path.suffix.lower() in (".dex", ".bdex"):
             continue
 
         rel_path = file_path.relative_to(root_dir)
+        if rel_path.as_posix() in (".dennis/workspace.json", ".dennis/workspace.lock") or rel_path.as_posix().startswith(".dennis/.workspace-"):
+            continue
 
         if is_ignored(str(rel_path)):
             continue
@@ -256,6 +268,8 @@ def collect_project_files(root_dir):
 
     for file_path in sorted(dennis_dir.rglob("*")):
 
+        if (file_path.name in ("workspace.json", "workspace.lock") or file_path.name.startswith(".workspace-")) and file_path.parent == dennis_dir:
+            continue
         if any(part == ".staging-dir" or part.startswith(".directory_") for part in file_path.relative_to(root_dir).parts):
             continue
         if not file_path.is_file():
@@ -333,7 +347,7 @@ def _build_regions_manifest(root_dir, files_to_scan):
             continue
 
         try:
-            text = file_path.read_text(encoding="utf-8")
+            text = file_path.read_bytes().decode("utf-8")
         except (UnicodeDecodeError, OSError):
             continue
 
@@ -393,6 +407,7 @@ def pack_dex(
     parent_manifest=None,          # NEW
     force_detached=False,          # NEW
     parent_path=None,
+    workspace_root=None,
     _snapshot_root=None
 ):
     """
@@ -408,6 +423,15 @@ def pack_dex(
 
     from dennis.generic.opaque import OPAQUE_TYPE, MAX_ENVELOPE, validate_envelope
     opaque = payload_type == OPAQUE_TYPE
+
+    if opaque and output_path.suffix.lower() == ".bdex":
+        raise ValueError(
+            "Opaque payloads use the existing DEX profile"
+        )
+
+    profile = None if opaque else profile_for_output(output_path)
+    external_files = []
+
     if opaque:
         with payload_path.open('rb') as source:
             payload_obj = validate_envelope(source.read(MAX_ENVELOPE + 1))
@@ -449,7 +473,21 @@ def pack_dex(
     else:
         raise ValueError("Invalid plan parent binding kind")
 
-    root_dir = payload_path.parent
+    root_dir = Path(workspace_root).resolve(strict=True) if workspace_root is not None else payload_path.parent.resolve()
+    if not root_dir.is_dir():
+        raise ValueError("Workspace root is not a directory")
+    workspace = payload_obj.get("meta", {}).get("workspace")
+    if workspace is not None and not isinstance(workspace, dict):
+        raise ValueError("Invalid workspace plan metadata")
+    if isinstance(workspace, dict):
+        locator = workspace.get("root_locator")
+        if workspace_root is None and locator != ".":
+            raise ValueError("Workspace root is ambiguous; supply workspace_root")
+        if locator is not None:
+            if not isinstance(locator, str) or not locator or Path(locator).is_absolute() or "\x00" in locator or "\\" in locator:
+                raise ValueError("Invalid workspace root locator")
+            if (payload_path.resolve().parent / locator).resolve() != root_dir:
+                raise ValueError("Workspace root does not match the plan location")
 
     files_to_pack = []
     regions_manifest = None
@@ -458,7 +496,9 @@ def pack_dex(
         for key in ("active", "inactive"):
             scope_snapshot[key] = [
                 value for value in scope_snapshot[key]
-                if not any(part == ".staging-dir" or part.startswith(".directory_")
+                if value not in (".dennis/workspace.json", ".dennis/workspace.lock")
+                and not value.startswith(".dennis/.workspace-")
+                and not any(part == ".staging-dir" or part.startswith(".directory_")
                            for part in Path(value).parts)
             ]
 
@@ -471,22 +511,67 @@ def pack_dex(
         else:
             files_to_pack = collect_project_files(root_dir)
 
+        # BDEX must not silently omit an explicitly selected file.
+        if profile == "bdex" and scope_snapshot is not None:
+            selected = {
+                file.relative_to(root_dir).as_posix()
+                for file in files_to_pack
+            }
+            missing = set(scope_snapshot["active"]) - selected
+
+            if missing:
+                raise ValueError(
+                    "Missing BDEX scope files: "
+                    + ", ".join(sorted(missing))
+                )
+
         captured_files = []
+        captured_text_files = []
+
         for source in files_to_pack:
-            if source.name.endswith(".dex"):
+            if (
+                source.suffix.lower() in (".dex", ".bdex")
+                and scope_snapshot is None
+            ):
                 continue
-            if source.is_symlink() or not source.is_file():
+
+            if (
+                source.is_symlink()
+                or not source.is_file()
+                or not source.resolve().is_relative_to(
+                    root_dir.resolve()
+                )
+            ):
                 raise ValueError(f"Unsupported scoped file: {source}")
-            relative = source.relative_to(root_dir)
+
+            relative = validate_relative_path(
+                source.relative_to(root_dir).as_posix()
+            )
+
             target = _snapshot_root / "files" / relative
             target.parent.mkdir(parents=True, exist_ok=True)
+
             with source.open("rb") as src, target.open("xb") as dst:
                 shutil.copyfileobj(src, dst, 1024 * 1024)
+
+            binary = is_binary_payload(target, relative)
+
+            if binary and profile == "dex":
+                external_files.append(
+                    external_file_entry(relative, target)
+                )
+                continue
+
             captured_files.append(target)
+
+            if not binary:
+                captured_text_files.append(target)
+
         files_to_pack = captured_files
+
         regions_manifest = _build_regions_manifest(
             _snapshot_root / "files",
-            files_to_pack,
+            captured_text_files,
         )
 
     helpers_output = []
@@ -537,13 +622,13 @@ def pack_dex(
 
 
             if helper_source:
-                helper_path_fs = (payload_path.parent / helper_source).resolve()
+                helper_path_fs = (root_dir / helper_source).resolve()
             else:
                 helper_source = ch.get("helper_source")
 
                 if not helper_source:
                     raise SystemExit("[Dennis] ERROR: helper_source missing in plan")
-                helper_path_fs = (payload_path.parent / helper_source).resolve()
+                helper_path_fs = (root_dir / helper_source).resolve()
             
 
             # print("[DEBUG] resolving helper:", helper_path_fs)
@@ -641,7 +726,20 @@ def pack_dex(
         lineage = build_root_lineage(payload_hash)
 
     from dennis.dex.identity import IDENTITY_DOMAIN, canonical_dex_identity, canonical_member_inventory
+    packaging_bytes = (
+        None if opaque else
+        encode_packaging(
+            build_packaging(profile, external_files)
+        )
+    )
+
     inventory_members = []
+
+    if packaging_bytes is not None:
+        inventory_members.append(
+            (PACKAGING_PATH, packaging_bytes)
+        )
+
     for file_path in files_to_pack:
         relative = file_path.relative_to(_snapshot_root / "files").as_posix()
         inventory_members.append((f"payload/files/{relative}", file_path))
@@ -713,7 +811,6 @@ def pack_dex(
         # ----------------------------------------
 
         if include_files:
-            root_dir = payload_path.parent  # project dir assumption
 
             # ----------------------------------------
             # FILE SELECTION
@@ -722,10 +819,6 @@ def pack_dex(
             for file_path in files_to_pack:
 
                 if not file_path.is_file():
-                    continue
-
-                # skip artifact itself
-                if file_path.name.endswith(".dex"):
                     continue
 
                 rel_path = file_path.relative_to(_snapshot_root / "files")
@@ -755,6 +848,12 @@ def pack_dex(
 
         ti = _tarinfo_for_bytes("manifest.json", manifest_bytes)
         tar.addfile(ti, io.BytesIO(manifest_bytes))
+
+        if packaging_bytes is not None:
+            ti = _tarinfo_for_bytes(
+                PACKAGING_PATH, packaging_bytes
+            )
+            tar.addfile(ti, io.BytesIO(packaging_bytes))
 
         # ----------------------------------------
         # OPTIONAL: embed spec.json (meta layer)
