@@ -18,7 +18,13 @@ def test_iter_files_use_git_changed_falls_back_to_git_ignored_scan():
 
         subprocess.run(["git", "add", "a.py", ".gitignore"], cwd=root, check=True, capture_output=True)
         subprocess.run(
-            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+            [
+                "git",
+                "-c", "user.name=Dennis CI",
+                "-c", "user.email=ci@example.invalid",
+                "-c", "commit.gpgsign=false",
+                "commit", "-m", "init",
+            ],
             cwd=root,
             check=True,
             capture_output=True,
